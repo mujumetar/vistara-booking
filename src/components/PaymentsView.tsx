@@ -1,17 +1,24 @@
 import { useState } from 'react';
 import { IndianRupee, Search, CreditCard } from 'lucide-react';
-import { Booking, Payment } from '../types';
+import type { Booking, PaymentRecord, UserRole } from '../types';
 import { formatDate, formatINR } from '../lib/format';
 
 interface PaymentsViewProps {
-  payments: Payment[];
+  payments: PaymentRecord[];
   bookings: Booking[];
+  userRole: UserRole;
   onRecordPayment: (booking: Booking) => void;
 }
 
-export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsViewProps) {
+export function PaymentsView({
+  payments,
+  bookings,
+  userRole,
+  onRecordPayment,
+}: PaymentsViewProps) {
   const [methodFilter, setMethodFilter] = useState('All');
   const [search, setSearch] = useState('');
+  const isPrivileged = userRole === 'admin' || userRole === 'service_manager';
 
   const filtered = payments.filter((p) => {
     if (methodFilter !== 'All' && p.method !== methodFilter) return false;
@@ -27,19 +34,15 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
     return true;
   });
 
-  const totalCollected = payments
-    .filter((p) => p.status === 'Paid')
-    .reduce((s, p) => s + p.amount, 0);
+  const totalCollected = payments.reduce((s, p) => s + p.amount, 0);
 
   const byMethod = ['PayU', 'UPI', 'Bank Transfer', 'Cash'].map((m) => ({
     method: m,
-    amount: payments
-      .filter((p) => p.method === m && p.status === 'Paid')
-      .reduce((s, p) => s + p.amount, 0),
+    amount: payments.filter((p) => p.method === m).reduce((s, p) => s + p.amount, 0),
   }));
 
   const pendingBookings = bookings.filter(
-    (b) => b.status !== 'Cancelled' && b.total_amount - b.amount_paid > 0
+    (b) => b.status !== 'Cancelled' && b.balance_amount > 0
   );
 
   return (
@@ -47,15 +50,17 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
           <h1 className="font-display text-lg font-bold text-slate-900 sm:text-xl">
-            Payments &amp; Receipts Ledger
+            Payment Tracking &amp; History
           </h1>
           <p className="text-xs text-slate-500">
-            Track PayU gateway settlements, UPI token advances, bank transfers &amp; balance collections
+            {isPrivileged
+              ? 'Record additional customer payments, track advances & auto-recalculate balance amounts'
+              : 'View payment history for your submitted bookings (read-only)'}
           </p>
         </div>
         <div className="rounded-xl bg-emerald-50 px-4 py-2.5 text-left ring-1 ring-emerald-200 sm:text-right">
           <div className="text-[11px] font-semibold uppercase text-emerald-700">
-            Total Verified Collections
+            Total Collected
           </div>
           <div className="font-display text-lg font-extrabold text-emerald-900">
             {formatINR(totalCollected)}
@@ -63,10 +68,13 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
         </div>
       </div>
 
-      {/* Method Summary Cards */}
+      {/* Method Cards */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {byMethod.map((item) => (
-          <div key={item.method} className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs sm:p-4">
+          <div
+            key={item.method}
+            className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs sm:p-4"
+          >
             <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
               <span>{item.method}</span>
               <CreditCard className="h-3.5 w-3.5 text-teal-600" />
@@ -78,11 +86,11 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
         ))}
       </div>
 
-      {/* Quick Collect Row for Pending Bookings */}
-      {pendingBookings.length > 0 && (
+      {/* Pending Balance Quick Collect (Service Manager & Admin only) */}
+      {isPrivileged && pendingBookings.length > 0 && (
         <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-3.5 sm:p-4">
           <div className="mb-2.5 text-xs font-bold uppercase tracking-wider text-amber-900">
-            Bookings Awaiting Balance / Token Collection
+            Bookings With Balance Remaining — Click to Record Payment
           </div>
           <div className="flex flex-wrap gap-2">
             {pendingBookings.map((b) => (
@@ -94,7 +102,7 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
                 <span className="font-mono text-teal-800">{b.booking_ref}</span>
                 <span className="truncate">{b.customer_name}</span>
                 <span className="shrink-0 rounded bg-rose-50 px-1.5 py-0.5 text-rose-700">
-                  Due {formatINR(b.total_amount - b.amount_paid)}
+                  Due {formatINR(b.balance_amount)}
                 </span>
                 <IndianRupee className="h-3.5 w-3.5 shrink-0 text-teal-700" />
               </button>
@@ -109,7 +117,7 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
           <input
             type="text"
-            placeholder="Search Receipt #, Booking Ref, UTR..."
+            placeholder="Search Receipt #, Booking ID, UTR..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-teal-600 focus:outline-none"
@@ -132,7 +140,7 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
         </div>
       </div>
 
-      {/* Mobile Receipt Cards (< md) */}
+      {/* Mobile Cards (< md) */}
       <div className="space-y-3 md:hidden">
         {filtered.map((p) => (
           <div
@@ -147,7 +155,7 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
               </div>
               <div className="text-right">
                 <div className="font-display text-base font-extrabold text-emerald-700">
-                  {p.status === 'Refunded' ? `- ${formatINR(p.amount)}` : formatINR(p.amount)}
+                  {formatINR(p.amount)}
                 </div>
                 <span className="inline-block rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
                   {p.method}
@@ -155,27 +163,24 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
               </div>
             </div>
             <div className="flex items-center justify-between border-t border-slate-100 pt-2 text-xs text-slate-500">
-              <span>{p.payment_type}</span>
-              <span>{formatDate(p.paid_at)}</span>
+              <span>By {p.recorded_by}</span>
+              <span>{formatDate(p.payment_date)}</span>
             </div>
-            {p.transaction_ref && (
-              <div className="font-mono text-[11px] text-slate-500">UTR: {p.transaction_ref}</div>
-            )}
           </div>
         ))}
       </div>
 
-      {/* Desktop Ledger Table (md+) */}
+      {/* Desktop Table (md+) */}
       <div className="hidden overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs md:block">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase text-slate-500">
               <tr>
                 <th className="px-4 py-3">Receipt #</th>
-                <th className="px-4 py-3">Booking &amp; Guest</th>
-                <th className="px-4 py-3">Type</th>
+                <th className="px-4 py-3">Booking &amp; Customer</th>
                 <th className="px-4 py-3">Method &amp; UTR</th>
-                <th className="px-4 py-3">Date</th>
+                <th className="px-4 py-3">Recorded By</th>
+                <th className="px-4 py-3">Payment Date</th>
                 <th className="px-4 py-3 text-right">Amount</th>
               </tr>
             </thead>
@@ -191,9 +196,6 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
                     </div>
                     <div className="text-xs text-slate-700">{p.customer_name}</div>
                   </td>
-                  <td className="px-4 py-3 text-xs font-medium text-slate-700">
-                    {p.payment_type}
-                  </td>
                   <td className="px-4 py-3 text-xs">
                     <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold text-slate-700">
                       {p.method}
@@ -204,9 +206,10 @@ export function PaymentsView({ payments, bookings, onRecordPayment }: PaymentsVi
                       </div>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-xs text-slate-500">{formatDate(p.paid_at)}</td>
+                  <td className="px-4 py-3 text-xs text-slate-600">{p.recorded_by}</td>
+                  <td className="px-4 py-3 text-xs text-slate-500">{formatDate(p.payment_date)}</td>
                   <td className="px-4 py-3 text-right font-bold text-emerald-700">
-                    {p.status === 'Refunded' ? `- ${formatINR(p.amount)}` : formatINR(p.amount)}
+                    {formatINR(p.amount)}
                   </td>
                 </tr>
               ))}

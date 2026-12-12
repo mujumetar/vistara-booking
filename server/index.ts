@@ -1,35 +1,109 @@
-import express from 'express';
+import crypto from 'node:crypto';
+import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getStore, saveStore, StoreBooking } from './store.js';
+import type {
+  Booking,
+  BookingAuditEntry,
+  BookingStatus,
+  SalespersonPerformance,
+  UserRole,
+} from '../src/types.js';
+import { dispatchNewBookingEmails } from './email.js';
+import { runTravelReminderSweep } from './reminders.js';
+import { getStore, hashPassword, nowTimestamp, saveStore, StoredUser } from './store.js';
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
-function nowIso(): string {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+const AUTH_SECRET = process.env.AUTH_SECRET || 'vistara-holidays-bms-2026-secret';
+
+interface AuthContext {
+  id: number;
+  name: string;
+  email: string;
+  role: UserRole;
 }
 
-function logActivity(
-  entityType: string,
-  entityId: number,
-  action: string,
-  details: string,
-  actor = 'Staff'
-) {
-  const store = getStore();
-  store.counters.activity += 1;
-  store.activity_logs.push({
-    id: store.counters.activity,
-    entity_type: entityType,
-    entity_id: entityId,
-    action,
-    details,
-    actor,
-    created_at: nowIso(),
-  });
+interface AuthedRequest extends Request {
+  user?: AuthContext;
+}
+
+function signToken(user: StoredUser): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyToken(token: string): AuthContext | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      id: number;
+      email: string;
+      role: UserRole;
+      exp: number;
+    };
+    if (!parsed.exp || parsed.exp < Date.now()) return null;
+    const store = getStore();
+    const user = store.users.find((u) => u.id === parsed.id && u.is_active);
+    if (!user) return null;
+    return { id: user.id, name: user.name, email: user.email, role: user.role };
+  } catch {
+    return null;
+  }
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const user = token ? verifyToken(token) : null;
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  req.user = user;
+  next();
+}
+
+function requireRoles(...roles: UserRole[]) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.user) return res.status(401).json({ error: 'Authentication required' });
+    if (!roles.includes(req.user.role)) {
+      return res
+        .status(403)
+        .json({ error: 'Access denied. Only Service Manager or Admin can perform this action.' });
+    }
+    next();
+  };
+}
+
+function sanitizeBookingForUser(b: Booking, role: UserRole): Booking {
+  if (role === 'admin' || role === 'service_manager') {
+    return b;
+  }
+  // Salesperson: keep customer/travel/package details & their own points, strip confidential internal pricing/remarks
+  const {
+    early_checkin_paid: _e,
+    travel_charges: _tc,
+    per_person_travel_charges: _ptc,
+    internal_remarks: _ir,
+    service_charge: _sc,
+    ...rest
+  } = b;
+  return rest;
 }
 
 function nextBookingRef(): string {
@@ -43,16 +117,6 @@ function nextBookingRef(): string {
   return `VH-${year}-${num}`;
 }
 
-function nextLeadCode(): string {
-  const store = getStore();
-  let num = 1001 + store.leads.length;
-  const existing = new Set(store.leads.map((l) => l.lead_code));
-  while (existing.has(`LD-${num}`)) {
-    num += 1;
-  }
-  return `LD-${num}`;
-}
-
 function nextReceiptNo(): string {
   const store = getStore();
   const year = new Date().getFullYear();
@@ -64,385 +128,242 @@ function nextReceiptNo(): string {
   return `RCP-${year}-${num}`;
 }
 
-function computeBookingFinancials(input: {
-  adults: number;
-  children: number;
-  base_price_per_pax: number;
-  addons: Array<{ name: string; price: number }>;
-  discount_amount: number;
-  gst_percent: number;
-  token_per_pax?: number;
-}) {
-  const billablePax = Math.max(1, Number(input.adults || 0) + Number(input.children || 0) * 0.5);
-  const baseTotal = Math.round(billablePax * Number(input.base_price_per_pax || 0));
-  const addonsTotal = (input.addons || []).reduce((acc, a) => acc + Number(a.price || 0), 0);
-  const subtotal = Math.max(0, baseTotal + addonsTotal - Number(input.discount_amount || 0));
-  const gst = Math.round(subtotal * (Number(input.gst_percent || 0) / 100));
-  const totalAmount = subtotal + gst;
-  const tokenPerPax = input.token_per_pax ?? 2500;
-  const totalPax = Math.max(1, Number(input.adults || 0) + Number(input.children || 0));
-  const tokenRequired = Math.min(totalAmount, totalPax * tokenPerPax);
-  return { addonsTotal, totalAmount, tokenRequired };
-}
-
-function normalizePhoneDigits(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return digits.length > 10 ? digits.slice(-10) : digits;
+function recordAuditDiff(
+  bookingId: number,
+  bookingRef: string,
+  fieldLabel: string,
+  prevVal: unknown,
+  nextVal: unknown,
+  actor: AuthContext
+) {
+  const prevStr = String(prevVal ?? '');
+  const nextStr = String(nextVal ?? '');
+  if (prevStr === nextStr) return;
+  const store = getStore();
+  store.counters.audit += 1;
+  const entry: BookingAuditEntry = {
+    id: store.counters.audit,
+    booking_id: bookingId,
+    booking_ref: bookingRef,
+    field_label: fieldLabel,
+    previous_value: prevStr || '—',
+    new_value: nextStr || '—',
+    changed_by: actor.name,
+    changed_by_role: actor.role,
+    changed_at: nowTimestamp(),
+  };
+  store.audit_logs.push(entry);
 }
 
 // Health
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'vistara-holidays-bms', runtime: process.env.VERCEL ? 'vercel' : 'local' });
+  res.json({
+    ok: true,
+    service: 'vistara-holidays-bms',
+    runtime: process.env.VERCEL ? 'vercel' : 'local',
+  });
 });
 
-// Dashboard Summary
-app.get('/api/dashboard', (_req, res) => {
+// Cron endpoint for 1-day-before-travel notifications (runs even if no salesperson is logged in)
+app.get('/api/cron/travel-reminders', async (_req, res) => {
+  const result = await runTravelReminderSweep();
+  res.json({ ok: true, ...result });
+});
+
+// Auth
+app.post('/api/auth/login', (req, res) => {
+  const email = String(req.body?.email || '')
+    .trim()
+    .toLowerCase();
+  const password = String(req.body?.password || '');
   const store = getStore();
-  const allBookings = [...store.bookings].sort((a, b) => a.check_in.localeCompare(b.check_in));
-  const leads = store.leads;
-  const recentPayments = [...store.payments]
-    .sort((a, b) => b.paid_at.localeCompare(a.paid_at) || b.id - a.id)
-    .slice(0, 6);
-  const recentActivity = [...store.activity_logs].sort((a, b) => b.id - a.id).slice(0, 10);
+  const user = store.users.find((u) => u.email.toLowerCase() === email);
+  if (!user || user.password_hash !== hashPassword(password)) {
+    return res.status(401).json({ error: 'Invalid email or password' });
+  }
+  if (!user.is_active) {
+    return res.status(403).json({ error: 'Account is disabled. Contact Admin.' });
+  }
+  const token = signToken(user);
+  res.json({
+    token,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      is_active: user.is_active,
+      created_at: user.created_at,
+    },
+  });
+});
 
-  const nonCancelled = allBookings.filter((b) => b.status !== 'Cancelled');
-  const activeStatuses = new Set(['Token Paid', 'Confirmed', 'In Progress']);
-  const activeBookings = allBookings.filter((b) => activeStatuses.has(b.status));
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = store.users.find((u) => u.id === req.user!.id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  res.json({
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    role: user.role,
+    is_active: user.is_active,
+    created_at: user.created_at,
+  });
+});
 
-  const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
-  const in7Days = new Date(now);
-  in7Days.setDate(in7Days.getDate() + 7);
-  const in7DaysStr = in7Days.toISOString().slice(0, 10);
+// Package Templates
+app.get('/api/templates', requireAuth, (_req, res) => {
+  const store = getStore();
+  res.json(store.templates);
+});
 
-  const upcomingBookings = nonCancelled
-    .filter((b) => b.check_in >= todayStr && b.status !== 'Completed')
-    .slice(0, 8);
+// Dashboard (Role-aware: Salesperson sees own stats; Manager/Admin see all + reminders + team report)
+app.get('/api/dashboard', requireAuth, async (req: AuthedRequest, res) => {
+  const user = req.user!;
+  const store = getStore();
 
-  const upcomingArrivals7d = nonCancelled.filter(
-    (b) => b.check_in >= todayStr && b.check_in <= in7DaysStr
+  // Trigger daily 1-day-before-travel reminder sweep automatically
+  await runTravelReminderSweep();
+
+  const scopedBookings =
+    user.role === 'salesperson'
+      ? store.bookings.filter((b) => b.salesperson_id === user.id)
+      : store.bookings;
+
+  const nonCancelled = scopedBookings.filter((b) => b.status !== 'Cancelled');
+  const confirmedBookings = scopedBookings.filter(
+    (b) => b.status === 'Confirmed' || b.status === 'Completed'
   ).length;
+  const cancelledBookings = scopedBookings.filter((b) => b.status === 'Cancelled').length;
+  const pendingBookings = scopedBookings.filter(
+    (b) => b.status === 'Pending' || b.status === 'Payment Pending'
+  ).length;
+  const completedBookings = scopedBookings.filter((b) => b.status === 'Completed').length;
 
-  const pendingBalanceBookings = nonCancelled
-    .filter((b) => b.total_amount - b.amount_paid > 0)
-    .sort((a, b) => a.check_in.localeCompare(b.check_in));
+  const totalRevenue = nonCancelled.reduce((s, b) => s + Number(b.total_amount || 0), 0);
+  const totalCollected = nonCancelled.reduce((s, b) => s + Number(b.advance_paid || 0), 0);
+  const totalBalance = Math.max(0, totalRevenue - totalCollected);
+  const totalPoints = nonCancelled.reduce((s, b) => s + Number(b.points || 0), 0);
+  const totalServiceCharges =
+    user.role === 'salesperson'
+      ? undefined
+      : nonCancelled.reduce((s, b) => s + Number(b.service_charge || 0), 0);
 
-  const totalRevenueBooked = nonCancelled.reduce((s, b) => s + Number(b.total_amount || 0), 0);
-  const totalCollected = nonCancelled.reduce((s, b) => s + Number(b.amount_paid || 0), 0);
-  const pendingBalance = Math.max(0, totalRevenueBooked - totalCollected);
-
-  const openLeads = leads.filter((l) => !['Converted', 'Lost'].includes(l.stage)).length;
-  const convertedLeads = leads.filter((l) => l.stage === 'Converted').length;
-  const conversionRate = leads.length ? Math.round((convertedLeads / leads.length) * 100) : 0;
-
-  const statusCounts: Record<string, number> = {};
-  for (const b of allBookings) {
-    statusCounts[b.status] = (statusCounts[b.status] || 0) + 1;
-  }
-
-  const destMap = new Map<string, { destination: string; total: number; count: number }>();
+  // Monthly performance grouping
+  const monthMap = new Map<
+    string,
+    { month: string; count: number; revenue: number; points: number }
+  >();
   for (const b of nonCancelled) {
-    const cur = destMap.get(b.destination) || { destination: b.destination, total: 0, count: 0 };
-    cur.total += Number(b.total_amount || 0);
+    const m = (b.created_at || b.travel_date || '').slice(0, 7) || '2026-12';
+    const cur = monthMap.get(m) || { month: m, count: 0, revenue: 0, points: 0 };
     cur.count += 1;
-    destMap.set(b.destination, cur);
+    cur.revenue += Number(b.total_amount || 0);
+    cur.points += Number(b.points || 0);
+    monthMap.set(m, cur);
   }
+  const monthlyPerformance = Array.from(monthMap.values()).sort((a, b) =>
+    a.month.localeCompare(b.month)
+  );
+
+  // Admin & Service Manager: per-salesperson performance breakdown
+  let salespersonLeaderboard: SalespersonPerformance[] | undefined;
+  if (user.role === 'admin' || user.role === 'service_manager') {
+    const salespeople = store.users.filter((u) => u.role === 'salesperson');
+    salespersonLeaderboard = salespeople.map((sp) => {
+      const spBookings = store.bookings.filter((b) => b.salesperson_id === sp.id);
+      const spActive = spBookings.filter((b) => b.status !== 'Cancelled');
+      const spMonthMap = new Map<
+        string,
+        { month: string; count: number; revenue: number; points: number }
+      >();
+      for (const b of spActive) {
+        const m = (b.created_at || b.travel_date || '').slice(0, 7) || '2026-12';
+        const cur = spMonthMap.get(m) || { month: m, count: 0, revenue: 0, points: 0 };
+        cur.count += 1;
+        cur.revenue += Number(b.total_amount || 0);
+        cur.points += Number(b.points || 0);
+        spMonthMap.set(m, cur);
+      }
+      return {
+        user_id: sp.id,
+        name: sp.name,
+        email: sp.email,
+        is_active: sp.is_active,
+        total_bookings: spBookings.length,
+        confirmed_bookings: spBookings.filter(
+          (b) => b.status === 'Confirmed' || b.status === 'Completed'
+        ).length,
+        cancelled_bookings: spBookings.filter((b) => b.status === 'Cancelled').length,
+        pending_bookings: spBookings.filter(
+          (b) => b.status === 'Pending' || b.status === 'Payment Pending'
+        ).length,
+        total_revenue: spActive.reduce((s, b) => s + Number(b.total_amount || 0), 0),
+        total_collected: spActive.reduce((s, b) => s + Number(b.advance_paid || 0), 0),
+        total_balance: spActive.reduce((s, b) => s + Number(b.balance_amount || 0), 0),
+        total_points: spActive.reduce((s, b) => s + Number(b.points || 0), 0),
+        monthly: Array.from(spMonthMap.values()).sort((a, b) => a.month.localeCompare(b.month)),
+      };
+    });
+  }
+
+  const tomorrowReminders =
+    user.role === 'salesperson'
+      ? []
+      : [...store.reminders].sort((a, b) => b.id - a.id);
+
+  const recentBookings = [...scopedBookings]
+    .sort((a, b) => b.id - a.id)
+    .slice(0, 8)
+    .map((b) => sanitizeBookingForUser(b, user.role));
+
+  const recentAuditLogs =
+    user.role === 'salesperson'
+      ? []
+      : [...store.audit_logs].sort((a, b) => b.id - a.id).slice(0, 12);
 
   res.json({
-    stats: {
-      totalBookings: allBookings.length,
-      activeBookings: activeBookings.length,
-      upcomingArrivals7d,
-      openLeads,
-      totalRevenueBooked,
+    role: user.role,
+    summary: {
+      totalBookings: scopedBookings.length,
+      confirmedBookings,
+      cancelledBookings,
+      pendingBookings,
+      completedBookings,
+      totalRevenue,
       totalCollected,
-      pendingBalance,
-      conversionRate,
+      totalBalance,
+      totalPoints,
+      totalServiceCharges,
     },
-    statusCounts,
-    revenueByDestination: Array.from(destMap.values()),
-    upcomingBookings,
-    pendingBalanceBookings,
-    recentPayments,
-    recentActivity,
+    monthlyPerformance,
+    salespersonLeaderboard,
+    unreadRemindersCount: tomorrowReminders.filter((r) => !r.is_read).length,
+    tomorrowReminders,
+    recentBookings,
+    recentAuditLogs,
   });
 });
 
-// Packages
-app.get('/api/packages', (_req, res) => {
+// List Bookings (Role-scoped + confidentiality enforced)
+app.get('/api/bookings', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
   const store = getStore();
-  res.json([...store.packages].sort((a, b) => a.id - b.id));
-});
+  const { status, salesperson_id, q } = req.query;
 
-app.post('/api/packages', (req, res) => {
-  const store = getStore();
-  const p = req.body;
-  store.counters.package += 1;
-  const id = store.counters.package;
-  const code =
-    p.code?.trim() ||
-    `${String(p.destination || 'TRP').slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-4)}`;
-  const pkg = {
-    id,
-    code,
-    name: p.name,
-    destination: p.destination,
-    category: p.category || 'Custom',
-    duration_nights: Number(p.duration_nights || 2),
-    duration_days: Number(p.duration_days || 3),
-    price_per_person: Number(p.price_per_person || 5555),
-    min_pax: Number(p.min_pax || 2),
-    token_per_person: Number(p.token_per_person || 2500),
-    hotel_tier: p.hotel_tier || '3-Star Resort',
-    highlights: Array.isArray(p.highlights) ? p.highlights : [],
-    inclusions: Array.isArray(p.inclusions) ? p.inclusions : [],
-    exclusions: Array.isArray(p.exclusions) ? p.exclusions : [],
-    default_itinerary: Array.isArray(p.default_itinerary) ? p.default_itinerary : [],
-    image_url:
-      p.image_url ||
-      'https://images.unsplash.com/photo-1512343879784-a960bf40e7f2?auto=format&fit=crop&w=900&q=80',
-    is_active: p.is_active ?? 1,
-    created_at: nowIso(),
-  };
-  store.packages.push(pkg);
-  logActivity('package', id, 'Package Created', `Added package ${p.name}`);
-  saveStore();
-  res.status(201).json(pkg);
-});
-
-app.put('/api/packages/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  const idx = store.packages.findIndex((x) => x.id === id);
-  if (idx === -1) return res.status(404).json({ error: 'Package not found' });
-  const p = req.body;
-  store.packages[idx] = {
-    ...store.packages[idx],
-    name: p.name ?? store.packages[idx].name,
-    destination: p.destination ?? store.packages[idx].destination,
-    category: p.category ?? store.packages[idx].category,
-    duration_nights: Number(p.duration_nights ?? store.packages[idx].duration_nights),
-    duration_days: Number(p.duration_days ?? store.packages[idx].duration_days),
-    price_per_person: Number(p.price_per_person ?? store.packages[idx].price_per_person),
-    min_pax: Number(p.min_pax ?? store.packages[idx].min_pax),
-    token_per_person: Number(p.token_per_person ?? store.packages[idx].token_per_person),
-    hotel_tier: p.hotel_tier ?? store.packages[idx].hotel_tier,
-    highlights: p.highlights ?? store.packages[idx].highlights,
-    inclusions: p.inclusions ?? store.packages[idx].inclusions,
-    exclusions: p.exclusions ?? store.packages[idx].exclusions,
-    default_itinerary: p.default_itinerary ?? store.packages[idx].default_itinerary,
-    image_url: p.image_url ?? store.packages[idx].image_url,
-    is_active: p.is_active ?? store.packages[idx].is_active,
-  };
-  saveStore();
-  res.json(store.packages[idx]);
-});
-
-app.delete('/api/packages/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  store.packages = store.packages.filter((p) => p.id !== id);
-  saveStore();
-  res.json({ ok: true });
-});
-
-// Leads
-app.get('/api/leads', (_req, res) => {
-  const store = getStore();
-  const pkgMap = new Map(store.packages.map((p) => [p.id, p.name]));
-  const rows = [...store.leads]
-    .sort((a, b) => b.id - a.id)
-    .map((l) => ({
-      ...l,
-      package_name: l.package_id ? pkgMap.get(l.package_id) : undefined,
-    }));
-  res.json(rows);
-});
-
-app.post('/api/leads', (req, res) => {
-  const store = getStore();
-  const l = req.body;
-  store.counters.lead += 1;
-  const id = store.counters.lead;
-  const leadCode = nextLeadCode();
-  const now = nowIso();
-  const created = {
-    id,
-    lead_code: leadCode,
-    customer_name: l.customer_name,
-    phone: l.phone,
-    whatsapp: l.whatsapp || l.phone,
-    email: l.email || '',
-    origin_city: l.origin_city || '',
-    preferred_language: l.preferred_language || 'Telugu',
-    source: l.source || 'WhatsApp',
-    package_id: l.package_id || null,
-    destination: l.destination || 'Goa',
-    travel_date: l.travel_date || '',
-    pax_count: Number(l.pax_count || 2),
-    budget_per_person: Number(l.budget_per_person || 0),
-    stage: l.stage || 'New',
-    notes: l.notes || '',
-    assigned_to: l.assigned_to || 'Sai Kiran Reddy',
-    created_at: now,
-    updated_at: now,
-  };
-  store.leads.push(created);
-  logActivity('lead', id, 'Lead Added', `${leadCode} — ${l.customer_name} (${created.destination})`);
-  saveStore();
-  const pkg = created.package_id ? store.packages.find((p) => p.id === created.package_id) : undefined;
-  res.status(201).json({ ...created, package_name: pkg?.name });
-});
-
-app.put('/api/leads/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  const idx = store.leads.findIndex((x) => x.id === id);
-  if (idx === -1) return res.status(404).json({ error: 'Lead not found' });
-  const l = req.body;
-  store.leads[idx] = {
-    ...store.leads[idx],
-    customer_name: l.customer_name ?? store.leads[idx].customer_name,
-    phone: l.phone ?? store.leads[idx].phone,
-    whatsapp: l.whatsapp || l.phone || store.leads[idx].whatsapp,
-    email: l.email ?? store.leads[idx].email,
-    origin_city: l.origin_city ?? store.leads[idx].origin_city,
-    preferred_language: l.preferred_language ?? store.leads[idx].preferred_language,
-    source: l.source ?? store.leads[idx].source,
-    package_id: l.package_id !== undefined ? l.package_id : store.leads[idx].package_id,
-    destination: l.destination ?? store.leads[idx].destination,
-    travel_date: l.travel_date ?? store.leads[idx].travel_date,
-    pax_count: Number(l.pax_count ?? store.leads[idx].pax_count),
-    budget_per_person: Number(l.budget_per_person ?? store.leads[idx].budget_per_person),
-    stage: l.stage ?? store.leads[idx].stage,
-    notes: l.notes ?? store.leads[idx].notes,
-    assigned_to: l.assigned_to ?? store.leads[idx].assigned_to,
-    updated_at: nowIso(),
-  };
-  saveStore();
-  const pkg = store.leads[idx].package_id
-    ? store.packages.find((p) => p.id === store.leads[idx].package_id)
-    : undefined;
-  res.json({ ...store.leads[idx], package_name: pkg?.name });
-});
-
-app.delete('/api/leads/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  store.leads = store.leads.filter((l) => l.id !== id);
-  saveStore();
-  res.json({ ok: true });
-});
-
-app.post('/api/leads/:id/convert', (req, res) => {
-  const store = getStore();
-  const leadId = Number(req.params.id);
-  const lead = store.leads.find((l) => l.id === leadId);
-  if (!lead) return res.status(404).json({ error: 'Lead not found' });
-
-  const pkg = lead.package_id
-    ? store.packages.find((p) => p.id === lead.package_id)
-    : store.packages.find((p) => p.destination === lead.destination);
-
-  const checkIn =
-    lead.travel_date || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-  const nights = pkg ? pkg.duration_nights : 3;
-  const checkOutDate = new Date(`${checkIn}T00:00:00`);
-  checkOutDate.setDate(checkOutDate.getDate() + nights);
-  const checkOut = checkOutDate.toISOString().slice(0, 10);
-
-  const adults = Number(lead.pax_count || 2);
-  const basePrice = pkg ? pkg.price_per_person : Number(lead.budget_per_person || 5555);
-  const tokenPerPax = pkg ? pkg.token_per_person : 2500;
-  const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
-    adults,
-    children: 0,
-    base_price_per_pax: basePrice,
-    addons: [],
-    discount_amount: 0,
-    gst_percent: 0,
-    token_per_pax: tokenPerPax,
-  });
-
-  store.counters.booking += 1;
-  const id = store.counters.booking;
-  const bookingRef = nextBookingRef();
-  const now = nowIso();
-
-  const created: StoreBooking = {
-    id,
-    booking_ref: bookingRef,
-    lead_id: lead.id,
-    package_id: pkg ? pkg.id : null,
-    package_name: pkg ? pkg.name : `${lead.destination} Custom Package`,
-    destination: lead.destination,
-    customer_name: lead.customer_name,
-    phone: lead.phone,
-    whatsapp: lead.whatsapp || lead.phone,
-    email: lead.email || '',
-    origin_city: lead.origin_city || '',
-    preferred_language: lead.preferred_language || 'Telugu',
-    adults,
-    children: 0,
-    check_in: checkIn,
-    check_out: checkOut,
-    room_count: Math.max(1, Math.ceil(adults / 3)),
-    hotel_id: null,
-    hotel_name:
-      pkg?.destination === 'Manali'
-        ? 'Snow Crest Mountain View Resort'
-        : 'Sea Breeze Calangute Resort',
-    meal_plan: 'MAP (Breakfast & Dinner)',
-    transport_mode:
-      pkg?.destination === 'Manali'
-        ? 'Delhi–Manali–Delhi AC Volvo'
-        : 'Airport/Station Pickup & Drop',
-    transport_details: '',
-    coordinator_id: null,
-    coordinator_name: lead.assigned_to || 'Sai Kiran Reddy',
-    cruise_slot: '',
-    boat_party_slot: '',
-    base_price_per_pax: basePrice,
-    addons: [],
-    addons_total: addonsTotal,
-    discount_code: '',
-    discount_amount: 0,
-    gst_percent: 0,
-    total_amount: totalAmount,
-    token_required: tokenRequired,
-    amount_paid: 0,
-    status: 'Quoted',
-    id_verified: 0,
-    special_requests: lead.notes || '',
-    itinerary: pkg ? pkg.default_itinerary : [],
-    created_at: now,
-    updated_at: now,
-  };
-
-  store.bookings.push(created);
-  lead.stage = 'Converted';
-  lead.updated_at = now;
-  logActivity(
-    'booking',
-    id,
-    'Lead Converted',
-    `Converted lead ${lead.lead_code} to booking ${bookingRef}`
-  );
-  saveStore();
-  res.status(201).json(created);
-});
-
-// Bookings
-app.get('/api/bookings', (req, res) => {
-  const store = getStore();
-  const { status, destination, q } = req.query;
-  let rows = [...store.bookings].sort((a, b) => b.id - a.id);
+  let rows =
+    user.role === 'salesperson'
+      ? store.bookings.filter((b) => b.salesperson_id === user.id)
+      : [...store.bookings];
 
   if (status && status !== 'All') {
     rows = rows.filter((b) => b.status === status);
   }
-  if (destination && destination !== 'All') {
-    rows = rows.filter((b) => b.destination === destination);
+  if (salesperson_id && salesperson_id !== 'All' && user.role !== 'salesperson') {
+    rows = rows.filter((b) => b.salesperson_id === Number(salesperson_id));
   }
   if (q && typeof q === 'string' && q.trim()) {
     const term = q.trim().toLowerCase();
@@ -451,538 +372,541 @@ app.get('/api/bookings', (req, res) => {
         b.booking_ref.toLowerCase().includes(term) ||
         b.customer_name.toLowerCase().includes(term) ||
         b.phone.toLowerCase().includes(term) ||
-        b.package_name.toLowerCase().includes(term) ||
-        b.origin_city.toLowerCase().includes(term)
+        b.destination.toLowerCase().includes(term) ||
+        b.resort_name.toLowerCase().includes(term) ||
+        b.salesperson_name.toLowerCase().includes(term)
     );
   }
-  res.json(rows);
+
+  rows.sort((a, b) => b.id - a.id);
+  res.json(rows.map((b) => sanitizeBookingForUser(b, user.role)));
 });
 
-app.get('/api/bookings/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  const row = store.bookings.find((b) => b.id === id);
-  if (!row) return res.status(404).json({ error: 'Booking not found' });
-  const payments = store.payments
-    .filter((p) => p.booking_id === id)
-    .sort((a, b) => b.paid_at.localeCompare(a.paid_at));
-  res.json({ ...row, payments });
-});
-
-app.post('/api/bookings', (req, res) => {
-  const store = getStore();
-  const b = req.body;
-  const bookingRef = nextBookingRef();
-  const pkg = b.package_id
-    ? store.packages.find((p) => p.id === Number(b.package_id))
-    : undefined;
-
-  const addons = Array.isArray(b.addons) ? b.addons : [];
-  const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
-    adults: Number(b.adults || 2),
-    children: Number(b.children || 0),
-    base_price_per_pax: Number(b.base_price_per_pax ?? pkg?.price_per_person ?? 5555),
-    addons,
-    discount_amount: Number(b.discount_amount || 0),
-    gst_percent: Number(b.gst_percent || 0),
-    token_per_pax: pkg ? pkg.token_per_person : 2500,
-  });
-
-  const itinerary =
-    Array.isArray(b.itinerary) && b.itinerary.length > 0
-      ? b.itinerary
-      : pkg
-      ? pkg.default_itinerary
-      : [];
-
-  const hotelRow = b.hotel_id
-    ? store.vendors.find((v) => v.id === Number(b.hotel_id))
-    : undefined;
-  const coordRow = b.coordinator_id
-    ? store.coordinators.find((c) => c.id === Number(b.coordinator_id))
-    : undefined;
-
-  store.counters.booking += 1;
-  const newId = store.counters.booking;
-  const now = nowIso();
-
-  const created: StoreBooking = {
-    id: newId,
-    booking_ref: bookingRef,
-    lead_id: b.lead_id || null,
-    package_id: b.package_id || null,
-    package_name: b.package_name || pkg?.name || 'Custom Holiday Package',
-    destination: b.destination || pkg?.destination || 'Goa',
-    customer_name: b.customer_name,
-    phone: b.phone,
-    whatsapp: b.whatsapp || b.phone,
-    email: b.email || '',
-    origin_city: b.origin_city || '',
-    preferred_language: b.preferred_language || 'Telugu',
-    adults: Number(b.adults || 2),
-    children: Number(b.children || 0),
-    check_in: b.check_in,
-    check_out: b.check_out,
-    room_count: Number(b.room_count || 1),
-    hotel_id: b.hotel_id || null,
-    hotel_name: b.hotel_name || hotelRow?.name || '',
-    meal_plan: b.meal_plan || 'MAP (Breakfast & Dinner)',
-    transport_mode: b.transport_mode || 'Airport/Station Pickup & Drop',
-    transport_details: b.transport_details || '',
-    coordinator_id: b.coordinator_id || null,
-    coordinator_name: b.coordinator_name || coordRow?.name || '',
-    cruise_slot: b.cruise_slot || '',
-    boat_party_slot: b.boat_party_slot || '',
-    base_price_per_pax: Number(b.base_price_per_pax ?? pkg?.price_per_person ?? 5555),
-    addons,
-    addons_total: addonsTotal,
-    discount_code: b.discount_code || '',
-    discount_amount: Number(b.discount_amount || 0),
-    gst_percent: Number(b.gst_percent || 0),
-    total_amount: totalAmount,
-    token_required: b.token_required !== undefined ? Number(b.token_required) : tokenRequired,
-    amount_paid: Number(b.amount_paid || 0),
-    status: b.status || 'Confirmed',
-    id_verified: b.id_verified ? 1 : 0,
-    special_requests: b.special_requests || '',
-    itinerary,
-    created_at: now,
-    updated_at: now,
-  };
-
-  store.bookings.push(created);
-
-  if (Number(b.amount_paid || 0) > 0) {
-    store.counters.payment += 1;
-    store.payments.push({
-      id: store.counters.payment,
-      receipt_no: nextReceiptNo(),
-      booking_id: newId,
-      booking_ref: bookingRef,
-      customer_name: b.customer_name,
-      amount: Number(b.amount_paid),
-      payment_type: 'Token Advance',
-      method: b.initial_payment_method || 'UPI',
-      transaction_ref: b.initial_transaction_ref || '',
-      status: 'Paid',
-      paid_at: now,
-      notes: 'Initial booking payment',
-    });
-  }
-
-  logActivity(
-    'booking',
-    newId,
-    'Booking Created',
-    `${bookingRef} created for ${b.customer_name} (${created.adults}A/${created.children}C)`
-  );
-  saveStore();
-  res.status(201).json(created);
-});
-
-app.put('/api/bookings/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  const idx = store.bookings.findIndex((x) => x.id === id);
-  if (idx === -1) return res.status(404).json({ error: 'Booking not found' });
-  const existing = store.bookings[idx];
-  const b = req.body;
-
-  const addons = Array.isArray(b.addons) ? b.addons : existing.addons;
-  const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
-    adults: Number(b.adults ?? existing.adults),
-    children: Number(b.children ?? existing.children),
-    base_price_per_pax: Number(b.base_price_per_pax ?? existing.base_price_per_pax),
-    addons,
-    discount_amount: Number(b.discount_amount ?? existing.discount_amount),
-    gst_percent: Number(b.gst_percent ?? existing.gst_percent),
-  });
-
-  const hotelRow = b.hotel_id
-    ? store.vendors.find((v) => v.id === Number(b.hotel_id))
-    : undefined;
-  const coordRow = b.coordinator_id
-    ? store.coordinators.find((c) => c.id === Number(b.coordinator_id))
-    : undefined;
-
-  store.bookings[idx] = {
-    ...existing,
-    package_id: b.package_id !== undefined ? b.package_id : existing.package_id,
-    package_name: b.package_name ?? existing.package_name,
-    destination: b.destination ?? existing.destination,
-    customer_name: b.customer_name ?? existing.customer_name,
-    phone: b.phone ?? existing.phone,
-    whatsapp: b.whatsapp ?? existing.whatsapp,
-    email: b.email ?? existing.email,
-    origin_city: b.origin_city ?? existing.origin_city,
-    preferred_language: b.preferred_language ?? existing.preferred_language,
-    adults: Number(b.adults ?? existing.adults),
-    children: Number(b.children ?? existing.children),
-    check_in: b.check_in ?? existing.check_in,
-    check_out: b.check_out ?? existing.check_out,
-    room_count: Number(b.room_count ?? existing.room_count),
-    hotel_id: b.hotel_id !== undefined ? b.hotel_id : existing.hotel_id,
-    hotel_name: b.hotel_name ?? hotelRow?.name ?? existing.hotel_name,
-    meal_plan: b.meal_plan ?? existing.meal_plan,
-    transport_mode: b.transport_mode ?? existing.transport_mode,
-    transport_details: b.transport_details ?? existing.transport_details,
-    coordinator_id: b.coordinator_id !== undefined ? b.coordinator_id : existing.coordinator_id,
-    coordinator_name: b.coordinator_name ?? coordRow?.name ?? existing.coordinator_name,
-    cruise_slot: b.cruise_slot ?? existing.cruise_slot,
-    boat_party_slot: b.boat_party_slot ?? existing.boat_party_slot,
-    base_price_per_pax: Number(b.base_price_per_pax ?? existing.base_price_per_pax),
-    addons,
-    addons_total: addonsTotal,
-    discount_code: b.discount_code ?? existing.discount_code,
-    discount_amount: Number(b.discount_amount ?? existing.discount_amount),
-    gst_percent: Number(b.gst_percent ?? existing.gst_percent),
-    total_amount: totalAmount,
-    token_required: b.token_required !== undefined ? Number(b.token_required) : tokenRequired,
-    status: b.status ?? existing.status,
-    id_verified: b.id_verified !== undefined ? (b.id_verified ? 1 : 0) : existing.id_verified,
-    special_requests: b.special_requests ?? existing.special_requests,
-    itinerary: b.itinerary ?? existing.itinerary,
-    updated_at: nowIso(),
-  };
-
-  logActivity(
-    'booking',
-    id,
-    'Booking Updated',
-    `Updated ${existing.booking_ref} (${store.bookings[idx].status})`
-  );
-  saveStore();
-  res.json(store.bookings[idx]);
-});
-
-app.patch('/api/bookings/:id/status', (req, res) => {
+// Single Booking with payments & audit log
+app.get('/api/bookings/:id', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
   const store = getStore();
   const id = Number(req.params.id);
   const booking = store.bookings.find((b) => b.id === id);
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
 
-  booking.status = req.body.status;
-  booking.updated_at = nowIso();
-  logActivity('booking', id, 'Status Changed', `${booking.booking_ref} marked as ${req.body.status}`);
-  saveStore();
-  res.json(booking);
-});
-
-app.delete('/api/bookings/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  store.bookings = store.bookings.filter((b) => b.id !== id);
-  store.payments = store.payments.filter((p) => p.booking_id !== id);
-  saveStore();
-  res.json({ ok: true });
-});
-
-// Payments
-app.get('/api/payments', (_req, res) => {
-  const store = getStore();
-  res.json(
-    [...store.payments].sort((a, b) => b.paid_at.localeCompare(a.paid_at) || b.id - a.id)
-  );
-});
-
-app.post('/api/payments', (req, res) => {
-  const store = getStore();
-  const p = req.body;
-  const booking = store.bookings.find((b) => b.id === Number(p.booking_id));
-  if (!booking) return res.status(404).json({ error: 'Booking not found' });
-
-  const amount = Number(p.amount || 0);
-  if (amount <= 0) return res.status(400).json({ error: 'Amount must be greater than zero' });
-
-  store.counters.payment += 1;
-  const id = store.counters.payment;
-  const receiptNo = nextReceiptNo();
-  const isRefund = p.payment_type === 'Refund';
-
-  const payment = {
-    id,
-    receipt_no: receiptNo,
-    booking_id: booking.id,
-    booking_ref: booking.booking_ref,
-    customer_name: booking.customer_name,
-    amount,
-    payment_type: p.payment_type || 'Balance Payment',
-    method: p.method || 'UPI',
-    transaction_ref: p.transaction_ref || '',
-    status: (isRefund ? 'Refunded' : 'Paid') as 'Paid' | 'Refunded',
-    paid_at: nowIso(),
-    notes: p.notes || '',
-  };
-
-  store.payments.push(payment);
-
-  const netPaid = store.payments
-    .filter((item) => item.booking_id === booking.id)
-    .reduce(
-      (sum, item) =>
-        item.status === 'Paid'
-          ? sum + item.amount
-          : item.status === 'Refunded'
-          ? sum - item.amount
-          : sum,
-      0
-    );
-
-  booking.amount_paid = Math.max(0, netPaid);
-  if (!isRefund && ['Inquiry', 'Quoted'].includes(booking.status) && booking.amount_paid > 0) {
-    booking.status = booking.amount_paid >= booking.total_amount ? 'Confirmed' : 'Token Paid';
+  if (user.role === 'salesperson' && booking.salesperson_id !== user.id) {
+    return res.status(403).json({ error: 'You can only view your own bookings.' });
   }
-  booking.updated_at = nowIso();
 
-  logActivity(
-    'payment',
-    id,
-    isRefund ? 'Refund Issued' : 'Payment Recorded',
-    `${receiptNo}: ₹${amount.toLocaleString('en-IN')} (${payment.method}) for ${booking.booking_ref}`
-  );
-  saveStore();
-  res.status(201).json(payment);
+  const payments = store.payments
+    .filter((p) => p.booking_id === id)
+    .sort((a, b) => b.id - a.id);
+  const auditLogs =
+    user.role === 'salesperson'
+      ? []
+      : store.audit_logs.filter((a) => a.booking_id === id).sort((a, b) => b.id - a.id);
+
+  res.json({
+    ...sanitizeBookingForUser(booking, user.role),
+    payments,
+    auditLogs,
+  });
 });
 
-// Vendors
-app.get('/api/vendors', (_req, res) => {
-  const store = getStore();
-  res.json(
-    [...store.vendors].sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name))
-  );
-});
-
-app.post('/api/vendors', (req, res) => {
-  const store = getStore();
-  const v = req.body;
-  store.counters.vendor += 1;
-  const created = {
-    id: store.counters.vendor,
-    name: v.name,
-    type: v.type,
-    location: v.location,
-    contact_person: v.contact_person || '',
-    phone: v.phone || '',
-    rate_note: v.rate_note || '',
-    status: v.status || 'Active',
-    notes: v.notes || '',
-  };
-  store.vendors.push(created);
-  saveStore();
-  res.status(201).json(created);
-});
-
-app.put('/api/vendors/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  const idx = store.vendors.findIndex((v) => v.id === id);
-  if (idx === -1) return res.status(404).json({ error: 'Vendor not found' });
-  store.vendors[idx] = { ...store.vendors[idx], ...req.body, id };
-  saveStore();
-  res.json(store.vendors[idx]);
-});
-
-app.delete('/api/vendors/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  store.vendors = store.vendors.filter((v) => v.id !== id);
-  saveStore();
-  res.json({ ok: true });
-});
-
-// Coordinators
-app.get('/api/coordinators', (_req, res) => {
-  const store = getStore();
-  const activeStatuses = new Set(['Confirmed', 'In Progress', 'Token Paid']);
-  const rows = store.coordinators.map((c) => ({
-    ...c,
-    active_tours_count: store.bookings.filter(
-      (b) => b.coordinator_id === c.id && activeStatuses.has(b.status)
-    ).length,
-  }));
-  res.json(rows);
-});
-
-app.post('/api/coordinators', (req, res) => {
-  const store = getStore();
-  const c = req.body;
-  store.counters.coordinator += 1;
-  const created = {
-    id: store.counters.coordinator,
-    name: c.name,
-    phone: c.phone,
-    whatsapp: c.whatsapp || c.phone,
-    languages: c.languages,
-    base_location: c.base_location,
-    status: c.status || 'Available',
-  };
-  store.coordinators.push(created);
-  saveStore();
-  res.status(201).json(created);
-});
-
-app.put('/api/coordinators/:id', (req, res) => {
-  const store = getStore();
-  const id = Number(req.params.id);
-  const idx = store.coordinators.findIndex((c) => c.id === id);
-  if (idx === -1) return res.status(404).json({ error: 'Coordinator not found' });
-  store.coordinators[idx] = { ...store.coordinators[idx], ...req.body, id };
-  saveStore();
-  res.json(store.coordinators[idx]);
-});
-
-// Public Customer Portal Endpoints
-app.get('/api/public/packages', (_req, res) => {
-  const store = getStore();
-  res.json(store.packages.filter((p) => p.is_active === 1).sort((a, b) => a.id - b.id));
-});
-
-app.post('/api/public/book', (req, res) => {
+// Submit New Booking (locks immediately + sends dual separated emails)
+app.post('/api/bookings', requireAuth, async (req: AuthedRequest, res) => {
+  const user = req.user!;
   const store = getStore();
   const b = req.body;
-  if (!b.customer_name || !b.phone || !b.check_in) {
-    return res.status(400).json({ error: 'Name, phone number, and check-in date are required' });
+
+  if (!b.customer_name || !b.phone || !b.email || !b.destination || !b.travel_date) {
+    return res.status(400).json({
+      error: 'Customer Name, Phone, Email, Destination, and Travel Date are required.',
+    });
   }
-  const pkg = b.package_id
-    ? store.packages.find((p) => p.id === Number(b.package_id))
-    : undefined;
 
-  const nights = pkg ? pkg.duration_nights : 3;
-  const checkOutDate = new Date(`${b.check_in}T00:00:00`);
-  checkOutDate.setDate(checkOutDate.getDate() + nights);
-  const checkOut = b.check_out || checkOutDate.toISOString().slice(0, 10);
+  const passengers = Math.max(1, Number(b.passengers_count || 1));
+  const pricePerPerson = Math.max(0, Number(b.package_price_per_person || 0));
+  const totalAmount = Math.round(pricePerPerson * passengers);
+  const advancePaid = Math.max(0, Number(b.advance_paid || 0));
+  const balanceAmount = Math.max(0, totalAmount - advancePaid);
 
-  const adults = Number(b.adults || 2);
-  const children = Number(b.children || 0);
-  const basePrice = pkg ? pkg.price_per_person : 5555;
-  const tokenPerPax = pkg ? pkg.token_per_person : 2500;
-  const discountAmount = b.discount_code?.trim().toUpperCase() === 'VH1500' ? 1500 : 0;
+  const isPrivileged = user.role === 'admin' || user.role === 'service_manager';
+  const travelCharges = isPrivileged ? Math.max(0, Number(b.travel_charges || 0)) : 0;
+  const perPersonTravelCharges = isPrivileged
+    ? Number(b.per_person_travel_charges || (passengers ? Math.round(travelCharges / passengers) : 0))
+    : 0;
+  const serviceCharge = isPrivileged ? Math.max(0, Number(b.service_charge || 0)) : 0;
+  // Auto-calculate points if not supplied by Service Manager/Admin
+  const autoPoints = Math.max(10, Math.round(totalAmount / 500));
+  const points = isPrivileged && b.points !== undefined ? Number(b.points) : autoPoints;
 
-  const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
-    adults,
-    children,
-    base_price_per_pax: basePrice,
-    addons: [],
-    discount_amount: discountAmount,
-    gst_percent: 0,
-    token_per_pax: tokenPerPax,
-  });
+  let salespersonId = user.id;
+  let salespersonName = user.name;
+  if (isPrivileged && b.salesperson_id) {
+    const sp = store.users.find((u) => u.id === Number(b.salesperson_id));
+    if (sp) {
+      salespersonId = sp.id;
+      salespersonName = sp.name;
+    }
+  }
 
-  const now = nowIso();
-  store.counters.lead += 1;
-  const leadId = store.counters.lead;
-  const leadCode = nextLeadCode();
-  store.leads.push({
-    id: leadId,
-    lead_code: leadCode,
-    customer_name: b.customer_name,
-    phone: b.phone,
-    whatsapp: b.whatsapp || b.phone,
-    email: b.email || '',
-    origin_city: b.origin_city || '',
-    preferred_language: b.preferred_language || 'Telugu',
-    source: 'Website',
-    package_id: pkg ? pkg.id : null,
-    destination: pkg ? pkg.destination : b.destination || 'Goa',
-    travel_date: b.check_in,
-    pax_count: adults + children,
-    budget_per_person: basePrice,
-    stage: 'Converted',
-    notes: b.special_requests || 'Submitted via Online Booking Portal',
-    assigned_to: 'Mirza Saghir Ali',
-    created_at: now,
-    updated_at: now,
-  });
+  const initialStatus: BookingStatus =
+    isPrivileged && b.status
+      ? b.status
+      : balanceAmount === 0 && totalAmount > 0
+      ? 'Confirmed'
+      : advancePaid > 0
+      ? 'Payment Pending'
+      : 'Pending';
 
   store.counters.booking += 1;
-  const bookingId = store.counters.booking;
+  const id = store.counters.booking;
   const bookingRef = nextBookingRef();
+  const now = nowTimestamp();
 
-  const created: StoreBooking = {
-    id: bookingId,
+  const created: Booking = {
+    id,
     booking_ref: bookingRef,
-    lead_id: leadId,
-    package_id: pkg ? pkg.id : null,
-    package_name: pkg ? pkg.name : 'Custom Holiday Inquiry',
-    destination: pkg ? pkg.destination : b.destination || 'Goa',
-    customer_name: b.customer_name,
-    phone: b.phone,
-    whatsapp: b.whatsapp || b.phone,
-    email: b.email || '',
-    origin_city: b.origin_city || '',
-    preferred_language: b.preferred_language || 'Telugu',
-    adults,
-    children,
-    check_in: b.check_in,
-    check_out: checkOut,
-    room_count: Math.max(1, Math.ceil(adults / 2)),
-    hotel_id: null,
-    hotel_name:
-      pkg?.destination === 'Manali'
-        ? 'Snow Crest Mountain View Resort'
-        : 'Sea Breeze Calangute Resort',
-    meal_plan: 'MAP (Breakfast & Dinner)',
-    transport_mode: b.transport_mode || 'Airport/Station Pickup & Drop',
-    transport_details: '',
-    coordinator_id: null,
-    coordinator_name: 'To Be Assigned',
-    cruise_slot: '',
-    boat_party_slot: '',
-    base_price_per_pax: basePrice,
-    addons: [],
-    addons_total: addonsTotal,
-    discount_code: discountAmount ? 'VH1500' : '',
-    discount_amount: discountAmount,
-    gst_percent: 0,
+    status: initialStatus,
+    is_locked: true, // Permanently locked for salespeople after submission
+    salesperson_id: salespersonId,
+    salesperson_name: salespersonName,
+
+    customer_name: String(b.customer_name).trim(),
+    phone: String(b.phone).trim(),
+    alternate_phone: String(b.alternate_phone || '').trim(),
+    email: String(b.email).trim(),
+    customer_location: String(b.customer_location || '').trim(),
+
+    destination: String(b.destination).trim(),
+    travel_date: String(b.travel_date),
+    check_in: String(b.check_in || b.travel_date),
+    check_out: String(b.check_out || b.travel_date),
+    pickup_location: String(b.pickup_location || '').trim(),
+    pickup_time: String(b.pickup_time || '').trim(),
+    drop_location: String(b.drop_location || '').trim(),
+    drop_time: String(b.drop_time || '').trim(),
+
+    resort_name: String(b.resort_name || '').trim(),
+    alternate_resort: String(b.alternate_resort || '').trim(),
+    meal_plan: String(b.meal_plan || 'MAP (Breakfast & Dinner)').trim(),
+    early_checkin_paid: isPrivileged && b.early_checkin_paid === 'Yes' ? 'Yes' : 'No',
+
+    activities: String(b.activities || '').trim(),
+    sightseeing: String(b.sightseeing || '').trim(),
+    itinerary: String(b.itinerary || '').trim(),
+    passengers_count: passengers,
+    package_price_per_person: pricePerPerson,
     total_amount: totalAmount,
-    token_required: tokenRequired,
-    amount_paid: 0,
-    status: 'Inquiry',
-    id_verified: 0,
-    special_requests: b.special_requests || '',
-    itinerary: pkg ? pkg.default_itinerary : [],
+    advance_paid: advancePaid,
+    balance_amount: balanceAmount,
+
+    travel_charges: travelCharges,
+    per_person_travel_charges: perPersonTravelCharges,
+    internal_remarks: isPrivileged ? String(b.internal_remarks || '').trim() : '',
+    service_charge: serviceCharge,
+    points,
+
+    reminder_sent_for_date: null,
     created_at: now,
     updated_at: now,
   };
 
   store.bookings.push(created);
-  logActivity(
-    'booking',
-    bookingId,
-    'Online Booking Request',
-    `${bookingRef} submitted by ${b.customer_name} via Customer Portal`,
-    'Customer Portal'
-  );
+
+  if (advancePaid > 0) {
+    store.counters.payment += 1;
+    store.payments.push({
+      id: store.counters.payment,
+      receipt_no: nextReceiptNo(),
+      booking_id: id,
+      booking_ref: bookingRef,
+      customer_name: created.customer_name,
+      amount: advancePaid,
+      payment_date: now.slice(0, 10),
+      method: b.payment_method || 'UPI',
+      transaction_ref: String(b.transaction_ref || '').trim(),
+      notes: 'Advance payment at booking submission',
+      recorded_by: user.name,
+      created_at: now,
+    });
+  }
+
+  store.counters.audit += 1;
+  store.audit_logs.push({
+    id: store.counters.audit,
+    booking_id: id,
+    booking_ref: bookingRef,
+    field_label: 'Booking Submitted & Locked',
+    previous_value: 'New Draft',
+    new_value: `${bookingRef} (${passengers} Pax, Total ₹${totalAmount.toLocaleString('en-IN')})`,
+    changed_by: user.name,
+    changed_by_role: user.role,
+    changed_at: now,
+  });
+
   saveStore();
-  res.status(201).json(created);
+
+  // Trigger both separated automated emails immediately
+  const emailLogs = await dispatchNewBookingEmails(created);
+  // Also evaluate tomorrow reminder immediately in case travel_date === tomorrow
+  await runTravelReminderSweep();
+
+  res.status(201).json({
+    booking: sanitizeBookingForUser(created, user.role),
+    emails_triggered: emailLogs.map((e) => ({
+      id: e.id,
+      email_type: e.email_type,
+      recipient_email: e.recipient_email,
+      delivery_status: e.delivery_status,
+    })),
+  });
 });
 
-app.get('/api/public/track', (req, res) => {
-  const store = getStore();
-  const ref = String(req.query.ref || '').trim().toUpperCase();
-  const phone = normalizePhoneDigits(String(req.query.phone || ''));
-  if (!ref || !phone) {
-    return res.status(400).json({ error: 'Booking Reference and Phone Number are required' });
-  }
-  const row = store.bookings.find((b) => b.booking_ref.toUpperCase() === ref);
+// Edit Booking — ONLY Service Manager or Admin (Salesperson gets 403)
+app.put(
+  '/api/bookings/:id',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const store = getStore();
+    const id = Number(req.params.id);
+    const idx = store.bookings.findIndex((b) => b.id === id);
+    if (idx === -1) return res.status(404).json({ error: 'Booking not found' });
 
-  if (!row || normalizePhoneDigits(row.phone) !== phone) {
-    return res.status(404).json({ error: 'No booking matched that Reference ID and Phone Number' });
-  }
+    const existing = store.bookings[idx];
+    const b = req.body;
 
-  const payments = store.payments
-    .filter((p) => p.booking_id === row.id)
-    .sort((a, b) => b.paid_at.localeCompare(a.paid_at))
-    .map(({ receipt_no, amount, payment_type, method, status, paid_at }) => ({
-      receipt_no,
+    const passengers = Math.max(1, Number(b.passengers_count ?? existing.passengers_count));
+    const pricePerPerson = Math.max(
+      0,
+      Number(b.package_price_per_person ?? existing.package_price_per_person)
+    );
+    const totalAmount = Math.round(passengers * pricePerPerson);
+    const advancePaid = Math.max(0, Number(b.advance_paid ?? existing.advance_paid));
+    const balanceAmount = Math.max(0, totalAmount - advancePaid);
+
+    const updated: Booking = {
+      ...existing,
+      status: (b.status ?? existing.status) as BookingStatus,
+      customer_name: b.customer_name ?? existing.customer_name,
+      phone: b.phone ?? existing.phone,
+      alternate_phone: b.alternate_phone ?? existing.alternate_phone,
+      email: b.email ?? existing.email,
+      customer_location: b.customer_location ?? existing.customer_location,
+
+      destination: b.destination ?? existing.destination,
+      travel_date: b.travel_date ?? existing.travel_date,
+      check_in: b.check_in ?? existing.check_in,
+      check_out: b.check_out ?? existing.check_out,
+      pickup_location: b.pickup_location ?? existing.pickup_location,
+      pickup_time: b.pickup_time ?? existing.pickup_time,
+      drop_location: b.drop_location ?? existing.drop_location,
+      drop_time: b.drop_time ?? existing.drop_time,
+
+      resort_name: b.resort_name ?? existing.resort_name,
+      alternate_resort: b.alternate_resort ?? existing.alternate_resort,
+      meal_plan: b.meal_plan ?? existing.meal_plan,
+      early_checkin_paid: b.early_checkin_paid ?? existing.early_checkin_paid ?? 'No',
+
+      activities: b.activities ?? existing.activities,
+      sightseeing: b.sightseeing ?? existing.sightseeing,
+      itinerary: b.itinerary ?? existing.itinerary,
+      passengers_count: passengers,
+      package_price_per_person: pricePerPerson,
+      total_amount: totalAmount,
+      advance_paid: advancePaid,
+      balance_amount: balanceAmount,
+
+      travel_charges: Number(b.travel_charges ?? existing.travel_charges ?? 0),
+      per_person_travel_charges: Number(
+        b.per_person_travel_charges ?? existing.per_person_travel_charges ?? 0
+      ),
+      internal_remarks: b.internal_remarks ?? existing.internal_remarks ?? '',
+      service_charge: Number(b.service_charge ?? existing.service_charge ?? 0),
+      points: Number(b.points ?? existing.points ?? 0),
+      updated_at: nowTimestamp(),
+    };
+
+    // Reset reminder schedule automatically if travel_date changed
+    if (updated.travel_date !== existing.travel_date) {
+      updated.reminder_sent_for_date = null;
+      store.reminders = store.reminders.filter((r) => r.booking_id !== id);
+    }
+
+    // Cancelled bookings must not trigger/retain active travel reminders
+    if (updated.status === 'Cancelled') {
+      store.reminders = store.reminders.filter((r) => r.booking_id !== id);
+    }
+
+    // Record field-by-field audit trail
+    const auditedFields: Array<[string, keyof Booking]> = [
+      ['Booking Status', 'status'],
+      ['Customer Name', 'customer_name'],
+      ['Phone Number', 'phone'],
+      ['Alternate Phone', 'alternate_phone'],
+      ['Email ID', 'email'],
+      ['Customer Location', 'customer_location'],
+      ['Destination', 'destination'],
+      ['Travel Date', 'travel_date'],
+      ['Check-in Date', 'check_in'],
+      ['Check-out Date', 'check_out'],
+      ['Pickup Location', 'pickup_location'],
+      ['Pickup Time', 'pickup_time'],
+      ['Drop Location', 'drop_location'],
+      ['Drop Time', 'drop_time'],
+      ['Resort Name', 'resort_name'],
+      ['Alternate Resort', 'alternate_resort'],
+      ['Meal Plan', 'meal_plan'],
+      ['Early Check-in Paid', 'early_checkin_paid'],
+      ['Activities', 'activities'],
+      ['Sightseeing', 'sightseeing'],
+      ['Itinerary', 'itinerary'],
+      ['Passengers', 'passengers_count'],
+      ['Package Price / Person', 'package_price_per_person'],
+      ['Total Amount', 'total_amount'],
+      ['Advance Paid', 'advance_paid'],
+      ['Balance Amount', 'balance_amount'],
+      ['Travel Charges', 'travel_charges'],
+      ['Per Person Travel Charges', 'per_person_travel_charges'],
+      ['Internal Remarks', 'internal_remarks'],
+      ['Service Charge', 'service_charge'],
+      ['Salesperson Points', 'points'],
+    ];
+
+    for (const [label, key] of auditedFields) {
+      recordAuditDiff(id, existing.booking_ref, label, existing[key], updated[key], user);
+    }
+
+    store.bookings[idx] = updated;
+    saveStore();
+
+    await runTravelReminderSweep();
+    res.json(updated);
+  }
+);
+
+// Update Status — ONLY Service Manager or Admin
+app.patch(
+  '/api/bookings/:id/status',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const store = getStore();
+    const id = Number(req.params.id);
+    const booking = store.bookings.find((b) => b.id === id);
+    if (!booking) return res.status(404).json({ error: 'Booking not found' });
+
+    const nextStatus = req.body.status as BookingStatus;
+    recordAuditDiff(id, booking.booking_ref, 'Booking Status', booking.status, nextStatus, user);
+    booking.status = nextStatus;
+    booking.updated_at = nowTimestamp();
+
+    if (nextStatus === 'Cancelled') {
+      store.reminders = store.reminders.filter((r) => r.booking_id !== id);
+    }
+    saveStore();
+    await runTravelReminderSweep();
+    res.json(booking);
+  }
+);
+
+// Delete Booking — Admin only
+app.delete(
+  '/api/bookings/:id',
+  requireAuth,
+  requireRoles('admin'),
+  (req: AuthedRequest, res) => {
+    const store = getStore();
+    const id = Number(req.params.id);
+    store.bookings = store.bookings.filter((b) => b.id !== id);
+    store.payments = store.payments.filter((p) => p.booking_id !== id);
+    store.reminders = store.reminders.filter((r) => r.booking_id !== id);
+    saveStore();
+    res.json({ ok: true });
+  }
+);
+
+// Record Additional Payment — ONLY Service Manager or Admin
+app.post(
+  '/api/payments',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const store = getStore();
+    const p = req.body;
+    const booking = store.bookings.find((b) => b.id === Number(p.booking_id));
+    if (!booking) return res.status(404).json({ error: 'Booking not found' });
+
+    const amount = Number(p.amount || 0);
+    if (amount <= 0) return res.status(400).json({ error: 'Amount must be greater than zero' });
+
+    store.counters.payment += 1;
+    const now = nowTimestamp();
+    const payment = {
+      id: store.counters.payment,
+      receipt_no: nextReceiptNo(),
+      booking_id: booking.id,
+      booking_ref: booking.booking_ref,
+      customer_name: booking.customer_name,
       amount,
-      payment_type,
-      method,
-      status,
-      paid_at,
-    }));
+      payment_date: String(p.payment_date || now.slice(0, 10)),
+      method: p.method || 'UPI',
+      transaction_ref: String(p.transaction_ref || '').trim(),
+      notes: String(p.notes || '').trim(),
+      recorded_by: user.name,
+      created_at: now,
+    };
 
-  res.json({ ...row, payments });
+    store.payments.push(payment);
+
+    const prevAdvance = booking.advance_paid;
+    const prevBalance = booking.balance_amount;
+    const prevStatus = booking.status;
+
+    booking.advance_paid = prevAdvance + amount;
+    booking.balance_amount = Math.max(0, booking.total_amount - booking.advance_paid);
+    if (booking.balance_amount === 0 && booking.status !== 'Cancelled' && booking.status !== 'Completed') {
+      booking.status = 'Confirmed';
+    }
+    booking.updated_at = now;
+
+    recordAuditDiff(booking.id, booking.booking_ref, 'Advance Paid', prevAdvance, booking.advance_paid, user);
+    recordAuditDiff(booking.id, booking.booking_ref, 'Balance Amount', prevBalance, booking.balance_amount, user);
+    recordAuditDiff(booking.id, booking.booking_ref, 'Booking Status', prevStatus, booking.status, user);
+    saveStore();
+
+    res.status(201).json(payment);
+  }
+);
+
+app.get('/api/payments', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
+  const store = getStore();
+  if (user.role === 'salesperson') {
+    const ownIds = new Set(
+      store.bookings.filter((b) => b.salesperson_id === user.id).map((b) => b.id)
+    );
+    return res.json(
+      store.payments.filter((p) => ownIds.has(p.booking_id)).sort((a, b) => b.id - a.id)
+    );
+  }
+  res.json([...store.payments].sort((a, b) => b.id - a.id));
+});
+
+// Travel Reminders (Service Manager & Admin)
+app.get(
+  '/api/reminders',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  async (_req, res) => {
+    await runTravelReminderSweep();
+    const store = getStore();
+    res.json([...store.reminders].sort((a, b) => b.id - a.id));
+  }
+);
+
+app.patch(
+  '/api/reminders/:id/read',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  (req, res) => {
+    const store = getStore();
+    const item = store.reminders.find((r) => r.id === Number(req.params.id));
+    if (!item) return res.status(404).json({ error: 'Reminder not found' });
+    item.is_read = true;
+    saveStore();
+    res.json(item);
+  }
+);
+
+// Email Outbox & Settings (Service Manager & Admin)
+app.get(
+  '/api/emails',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  (_req, res) => {
+    const store = getStore();
+    res.json({
+      settings: store.settings,
+      smtp_configured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
+      logs: [...store.email_logs].sort((a, b) => b.id - a.id),
+    });
+  }
+);
+
+app.patch(
+  '/api/settings',
+  requireAuth,
+  requireRoles('admin', 'service_manager'),
+  (req, res) => {
+    const store = getStore();
+    if (req.body.service_manager_email) {
+      store.settings.service_manager_email = String(req.body.service_manager_email).trim();
+    }
+    saveStore();
+    res.json(store.settings);
+  }
+);
+
+// Audit Logs (Service Manager & Admin)
+app.get(
+  '/api/audit-logs',
+  requireAuth,
+  requireRoles('service_manager', 'admin'),
+  (_req, res) => {
+    const store = getStore();
+    res.json([...store.audit_logs].sort((a, b) => b.id - a.id));
+  }
+);
+
+// User / Salesperson Account Management (Admin only)
+app.get('/api/users', requireAuth, requireRoles('admin'), (_req, res) => {
+  const store = getStore();
+  res.json(
+    store.users.map(({ password_hash: _ph, ...safe }) => safe)
+  );
+});
+
+app.post('/api/users', requireAuth, requireRoles('admin'), (req, res) => {
+  const store = getStore();
+  const { name, email, phone, role, password } = req.body;
+  if (!name || !email || !password) {
+    return res.status(400).json({ error: 'Name, email, and password are required' });
+  }
+  const cleanEmail = String(email).trim().toLowerCase();
+  if (store.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+    return res.status(409).json({ error: 'A user with this email already exists' });
+  }
+  store.counters.user += 1;
+  const created: StoredUser = {
+    id: store.counters.user,
+    name: String(name).trim(),
+    email: cleanEmail,
+    phone: String(phone || '').trim(),
+    role: (role as UserRole) || 'salesperson',
+    password_hash: hashPassword(String(password)),
+    is_active: true,
+    created_at: nowTimestamp(),
+  };
+  store.users.push(created);
+  saveStore();
+  const { password_hash: _ph, ...safe } = created;
+  res.status(201).json(safe);
+});
+
+app.patch('/api/users/:id', requireAuth, requireRoles('admin'), (req, res) => {
+  const store = getStore();
+  const user = store.users.find((u) => u.id === Number(req.params.id));
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (req.body.name !== undefined) user.name = String(req.body.name).trim();
+  if (req.body.phone !== undefined) user.phone = String(req.body.phone).trim();
+  if (req.body.role !== undefined) user.role = req.body.role as UserRole;
+  if (req.body.is_active !== undefined) user.is_active = Boolean(req.body.is_active);
+  if (req.body.password) user.password_hash = hashPassword(String(req.body.password));
+  saveStore();
+  const { password_hash: _ph, ...safe } = user;
+  res.json(safe);
 });
 
 // Explicit 404 for unknown API routes
@@ -990,7 +914,7 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
 });
 
-// Serve production frontend locally when not running inside Vercel serverless
+// Local server startup + daily background reminder scheduler
 if (!process.env.VERCEL) {
   const distDir = path.resolve(process.cwd(), 'dist');
   if (fs.existsSync(distDir)) {
@@ -1003,7 +927,12 @@ if (!process.env.VERCEL) {
 
   const PORT = Number(process.env.PORT || 3001);
   app.listen(PORT, () => {
-    console.log(`Vistara Holidays BMS API running on http://localhost:${PORT}`);
+    console.log(`Vistara Holidays BMS running on http://localhost:${PORT}`);
+    // Run automatic 1-day-before-travel sweep on startup and every hour
+    runTravelReminderSweep().catch(() => {});
+    setInterval(() => {
+      runTravelReminderSweep().catch(() => {});
+    }, 60 * 60 * 1000);
   });
 }
 

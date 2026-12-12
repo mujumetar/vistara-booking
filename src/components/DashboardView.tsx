@@ -1,29 +1,36 @@
 import {
   CalendarCheck2,
   IndianRupee,
-  Users,
+  Award,
+  CheckCircle2,
+  XCircle,
+  BellRing,
+  History,
+  Plus,
+  Lock,
   TrendingUp,
-  Clock,
-  ArrowRight,
-  PlaneLanding,
-  AlertCircle,
 } from 'lucide-react';
-import { Booking, DashboardSummary } from '../types';
+import type { Booking, DashboardResponse, UserAccount } from '../types';
 import { formatDate, formatINR, getStatusBadgeClass } from '../lib/format';
+import { api } from '../lib/api';
 
 interface DashboardViewProps {
-  data: DashboardSummary | null;
+  user: UserAccount;
+  data: DashboardResponse | null;
   onNewBooking: () => void;
-  onViewVoucher: (booking: Booking) => void;
-  onRecordPayment: (booking: Booking) => void;
+  onOpenBooking: (b: Booking) => void;
+  onRecordPayment: (b: Booking) => void;
+  onRefresh: () => void;
   onNavigate: (tab: string) => void;
 }
 
 export function DashboardView({
+  user,
   data,
   onNewBooking,
-  onViewVoucher,
+  onOpenBooking,
   onRecordPayment,
+  onRefresh,
   onNavigate,
 }: DashboardViewProps) {
   if (!data) {
@@ -36,70 +43,152 @@ export function DashboardView({
     );
   }
 
-  const { stats, upcomingBookings, pendingBalanceBookings, revenueByDestination, recentActivity } =
-    data;
+  const {
+    summary,
+    monthlyPerformance,
+    salespersonLeaderboard,
+    tomorrowReminders,
+    recentBookings,
+    recentAuditLogs,
+  } = data;
+
+  const isPrivileged = user.role === 'admin' || user.role === 'service_manager';
+
+  async function markRead(id: number) {
+    await api.markReminderRead(id);
+    onRefresh();
+  }
 
   const kpis = [
     {
-      label: 'Active Tours & Confirmed',
-      value: String(stats.activeBookings),
-      sub: `${stats.upcomingArrivals7d} arriving in next 7 days`,
+      label: isPrivileged ? 'Total Bookings' : 'My Bookings Created',
+      value: String(summary.totalBookings),
+      sub: `${summary.pendingBookings} Pending / Payment Pending`,
       icon: CalendarCheck2,
       color: 'bg-teal-50 text-teal-700',
     },
     {
-      label: 'Total Revenue Booked',
-      value: formatINR(stats.totalRevenueBooked),
-      sub: `${stats.totalBookings} total bookings`,
-      icon: TrendingUp,
-      color: 'bg-cyan-50 text-cyan-700',
-    },
-    {
-      label: 'Collected Payments',
-      value: formatINR(stats.totalCollected),
-      sub: `${formatINR(stats.pendingBalance)} balance pending`,
-      icon: IndianRupee,
+      label: 'Confirmed & Completed',
+      value: String(summary.confirmedBookings),
+      sub: `${summary.cancelledBookings} Cancelled`,
+      icon: CheckCircle2,
       color: 'bg-emerald-50 text-emerald-700',
     },
     {
-      label: 'Open Leads Pipeline',
-      value: String(stats.openLeads),
-      sub: `${stats.conversionRate}% lead conversion rate`,
-      icon: Users,
+      label: isPrivileged ? 'Total Booking Revenue' : 'My Booking Revenue',
+      value: formatINR(summary.totalRevenue),
+      sub: `Collected ${formatINR(summary.totalCollected)} · Due ${formatINR(summary.totalBalance)}`,
+      icon: IndianRupee,
+      color: 'bg-cyan-50 text-cyan-700',
+    },
+    {
+      label: isPrivileged ? 'Total Team Points' : 'My Points Earned',
+      value: `${summary.totalPoints} pts`,
+      sub: isPrivileged
+        ? `Service Charges: ${formatINR(summary.totalServiceCharges || 0)}`
+        : `${summary.cancelledBookings} Cancelled bookings`,
+      icon: Award,
       color: 'bg-amber-50 text-amber-700',
     },
   ];
 
   return (
     <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="flex flex-col justify-between gap-4 rounded-2xl bg-gradient-to-r from-slate-900 via-teal-900 to-cyan-900 p-6 text-white shadow-sm sm:flex-row sm:items-center">
+      {/* Banner */}
+      <div className="flex flex-col justify-between gap-4 rounded-2xl bg-gradient-to-r from-slate-900 via-teal-900 to-cyan-900 p-5 text-white shadow-sm sm:flex-row sm:items-center sm:p-6">
         <div>
           <div className="text-xs font-semibold uppercase tracking-wider text-amber-300">
-            Vistara Holidays Operations Desk
+            {user.role === 'salesperson'
+              ? 'Salesperson Workspace · Personal Performance'
+              : user.role === 'service_manager'
+              ? 'Service Manager Dispatch & Operations'
+              : 'Admin Executive Control Center'}
           </div>
-          <h1 className="mt-1 font-display text-2xl font-bold">
-            Live Bookings, Dispatch &amp; Revenue Overview
+          <h1 className="mt-1 font-display text-xl font-bold sm:text-2xl">
+            Welcome, {user.name}
           </h1>
-          <p className="mt-1 text-sm text-cyan-100/80">
-            Manage Goa &amp; Manali packages, Mandovi cruises, regional coordinators &amp; PayU/UPI collections.
+          <p className="mt-1 text-xs text-cyan-100/80 sm:text-sm">
+            {user.role === 'salesperson'
+              ? 'Submit bookings once — customer & service manager emails fire automatically and records lock safely.'
+              : 'Manage all bookings, internal charges, payments, modification audit logs & 1-day-before travel alerts.'}
           </p>
         </div>
-        <div className="flex flex-wrap gap-2.5">
-          <button
-            onClick={() => onNavigate('leads')}
-            className="rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-sm font-semibold text-white backdrop-blur transition hover:bg-white/20"
-          >
-            View Leads ({stats.openLeads})
-          </button>
-          <button
-            onClick={onNewBooking}
-            className="rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-sm transition hover:bg-amber-400"
-          >
-            + New Booking
-          </button>
-        </div>
+        <button
+          onClick={onNewBooking}
+          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-sm hover:bg-amber-400"
+        >
+          <Plus className="h-4 w-4" />
+          New Booking
+        </button>
       </div>
+
+      {/* 1-Day-Before Automatic Travel Reminders Banner (Service Manager & Admin) */}
+      {isPrivileged && tomorrowReminders.length > 0 && (
+        <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-4 shadow-xs sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="rounded-xl bg-amber-500 p-2 text-slate-950">
+                <BellRing className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="font-display text-sm font-extrabold text-amber-950 sm:text-base">
+                  Tomorrow&apos;s Travel Reminders ({tomorrowReminders.length})
+                </h2>
+                <p className="text-xs text-amber-800">
+                  Automatically triggered 1 day before travel date (active non-cancelled bookings)
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => onNavigate('emails')}
+              className="rounded-xl bg-amber-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-950"
+            >
+              View All Reminders &amp; Emails
+            </button>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+            {tomorrowReminders.slice(0, 4).map((rem) => (
+              <div
+                key={rem.id}
+                className="rounded-xl border border-amber-200 bg-white p-3.5 text-xs space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-teal-800">
+                    {rem.booking_ref} · {rem.destination}
+                  </span>
+                  {!rem.is_read ? (
+                    <button
+                      onClick={() => markRead(rem.id)}
+                      className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900 hover:bg-amber-200"
+                    >
+                      Mark Read
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-emerald-700">✓ Acknowledged</span>
+                  )}
+                </div>
+                <div className="font-bold text-slate-900 text-sm">
+                  {rem.customer_name} ({rem.phone})
+                </div>
+                <div className="text-slate-600">
+                  Resort: <strong>{rem.resort_name}</strong> · Travel: {formatDate(rem.travel_date)}
+                </div>
+                <div className="text-slate-600">
+                  Pickup: {rem.pickup_location} ({rem.pickup_time}) · Drop: {rem.drop_location} ({rem.drop_time})
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 border-t border-slate-100 pt-1.5">
+                  <span>
+                    Paid: <strong className="text-emerald-700">{formatINR(rem.advance_paid)}</strong> ·
+                    Balance: <strong className="text-rose-600">{formatINR(rem.balance_amount)}</strong>
+                  </span>
+                  <span className="text-slate-500">By {rem.salesperson_name}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -108,7 +197,7 @@ export function DashboardView({
           return (
             <div
               key={k.label}
-              className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs transition hover:border-teal-200"
+              className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
             >
               <div className="flex items-start justify-between">
                 <div>
@@ -127,177 +216,195 @@ export function DashboardView({
         })}
       </div>
 
-      {/* Main Two-Column Operational Panels */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        {/* Upcoming Arrivals */}
+        {/* Recent Bookings */}
         <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white shadow-xs">
           <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
-            <div className="flex items-center gap-2">
-              <PlaneLanding className="h-4 w-4 text-teal-600" />
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Upcoming Arrivals &amp; Active Departures
-              </h2>
-            </div>
+            <h2 className="font-display text-base font-bold text-slate-900">
+              {isPrivileged ? 'Recent Bookings (All Salespeople)' : 'My Submitted Bookings'}
+            </h2>
             <button
               onClick={() => onNavigate('bookings')}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-teal-700 hover:text-teal-900"
+              className="text-xs font-semibold text-teal-700 hover:text-teal-900"
             >
-              All Bookings <ArrowRight className="h-3.5 w-3.5" />
+              View All →
             </button>
           </div>
           <div className="divide-y divide-slate-100">
-            {upcomingBookings.length === 0 ? (
+            {recentBookings.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
-                No upcoming departures scheduled.
+                No bookings yet. Click &ldquo;+ New Booking&rdquo; to submit your first booking.
               </div>
             ) : (
-              upcomingBookings.map((b) => {
-                const balance = Math.max(0, b.total_amount - b.amount_paid);
-                return (
-                  <div
-                    key={b.id}
-                    className="flex flex-col justify-between gap-3 px-5 py-3.5 hover:bg-slate-50/70 sm:flex-row sm:items-center"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-bold text-teal-800">
-                          {b.booking_ref}
-                        </span>
-                        <span className="font-semibold text-slate-900 text-sm">
-                          {b.customer_name}
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${getStatusBadgeClass(
-                            b.status
-                          )}`}
-                        >
-                          {b.status}
-                        </span>
-                      </div>
-                      <div className="mt-1 text-xs text-slate-500">
-                        {b.package_name} ·{' '}
-                        <span className="font-medium text-slate-700">
-                          {formatDate(b.check_in)}
-                        </span>{' '}
-                        · {b.adults + b.children} Pax · Coord:{' '}
-                        <span className="font-medium text-teal-700">
-                          {b.coordinator_name || 'Unassigned'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {balance > 0 && (
-                        <button
-                          onClick={() => onRecordPayment(b)}
-                          className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
-                        >
-                          Due {formatINR(balance)}
-                        </button>
-                      )}
-                      <button
-                        onClick={() => onViewVoucher(b)}
-                        className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              recentBookings.map((b) => (
+                <div
+                  key={b.id}
+                  className="flex flex-col justify-between gap-3 px-5 py-3.5 hover:bg-slate-50/70 sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-teal-800">
+                        {b.booking_ref}
+                      </span>
+                      <span className="font-semibold text-slate-900 text-sm">{b.customer_name}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${getStatusBadgeClass(
+                          b.status
+                        )}`}
                       >
-                        Voucher
-                      </button>
+                        {b.status}
+                      </span>
+                      {user.role === 'salesperson' && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-slate-500">
+                          <Lock className="h-3 w-3" /> Read-Only
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 text-xs text-slate-500">
+                      {b.destination} · Travel {formatDate(b.travel_date)} · {b.passengers_count} Pax
+                      {isPrivileged ? ` · By ${b.salesperson_name}` : ` · +${b.points ?? 0} pts`}
                     </div>
                   </div>
-                );
-              })
+                  <div className="flex shrink-0 items-center gap-2">
+                    {isPrivileged && b.balance_amount > 0 && (
+                      <button
+                        onClick={() => onRecordPayment(b)}
+                        className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+                      >
+                        Due {formatINR(b.balance_amount)}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onOpenBooking(b)}
+                      className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      {isPrivileged ? 'Manage' : 'View'}
+                    </button>
+                  </div>
+                </div>
+              ))
             )}
           </div>
         </div>
 
-        {/* Pending Collections + Destination Breakdown */}
+        {/* Right Column: Monthly Performance + Audit Log */}
         <div className="space-y-6">
-          <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
-            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="h-4 w-4 text-amber-600" />
-                <h2 className="font-display text-base font-bold text-slate-900">
-                  Pending Balances
-                </h2>
-              </div>
-              <span className="rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-bold text-rose-700">
-                {formatINR(stats.pendingBalance)}
-              </span>
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="h-4 w-4 text-teal-600" />
+              <h2 className="font-display text-sm font-bold text-slate-900">
+                Monthly Booking Performance
+              </h2>
             </div>
-            <div className="divide-y divide-slate-100">
-              {pendingBalanceBookings.slice(0, 4).map((b) => {
-                const due = Math.max(0, b.total_amount - b.amount_paid);
-                return (
-                  <div key={b.id} className="flex items-center justify-between px-5 py-3">
-                    <div className="min-w-0 pr-2">
-                      <div className="truncate text-sm font-semibold text-slate-900">
-                        {b.customer_name}
-                      </div>
-                      <div className="text-xs text-slate-500">
-                        {b.booking_ref} · Arrival {formatDate(b.check_in)}
-                      </div>
+            <div className="mt-4 space-y-3">
+              {monthlyPerformance.length === 0 ? (
+                <div className="text-xs text-slate-500">No monthly data yet.</div>
+              ) : (
+                monthlyPerformance.map((m) => (
+                  <div key={m.month} className="rounded-xl bg-slate-50 p-3 text-xs">
+                    <div className="flex justify-between font-bold text-slate-900">
+                      <span>{m.month}</span>
+                      <span>{formatINR(m.revenue)}</span>
                     </div>
-                    <button
-                      onClick={() => onRecordPayment(b)}
-                      className="shrink-0 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800"
-                    >
-                      Collect {formatINR(due)}
-                    </button>
+                    <div className="mt-1 flex justify-between text-slate-500">
+                      <span>{m.count} Booking(s)</span>
+                      <span className="font-semibold text-amber-700">{m.points} pts</span>
+                    </div>
                   </div>
-                );
-              })}
-              {pendingBalanceBookings.length === 0 && (
-                <div className="p-5 text-center text-xs text-slate-500">
-                  All active bookings are 100% settled!
-                </div>
+                ))
               )}
             </div>
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="font-display text-sm font-bold text-slate-900">
-              Revenue by Destination
-            </h2>
-            <div className="mt-4 space-y-3">
-              {revenueByDestination.map((d) => {
-                const pct =
-                  stats.totalRevenueBooked > 0
-                    ? Math.round((d.total / stats.totalRevenueBooked) * 100)
-                    : 0;
-                return (
-                  <div key={d.destination}>
-                    <div className="flex justify-between text-xs font-medium">
-                      <span className="text-slate-700">
-                        {d.destination} ({d.count} trips)
-                      </span>
-                      <span className="font-bold text-slate-900">{formatINR(d.total)}</span>
+          {isPrivileged && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-amber-600" />
+                <h2 className="font-display text-sm font-bold text-slate-900">
+                  Recent Modification Audit Log
+                </h2>
+              </div>
+              <div className="mt-3 space-y-2.5">
+                {recentAuditLogs.slice(0, 5).map((log) => (
+                  <div key={log.id} className="border-l-2 border-amber-500 pl-3 text-xs">
+                    <div className="font-semibold text-slate-800">
+                      {log.booking_ref} · {log.field_label}
                     </div>
-                    <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-teal-600 to-cyan-500"
-                        style={{ width: `${Math.max(8, pct)}%` }}
-                      />
+                    <div className="text-slate-600">
+                      {log.previous_value} → <strong>{log.new_value}</strong>
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {log.changed_by} · {log.changed_at}
                     </div>
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex items-center gap-2">
-              <Clock className="h-4 w-4 text-slate-400" />
-              <h2 className="font-display text-sm font-bold text-slate-900">Recent Activity</h2>
-            </div>
-            <div className="mt-3 space-y-2.5">
-              {recentActivity.slice(0, 5).map((act) => (
-                <div key={act.id} className="border-l-2 border-teal-500 pl-3 text-xs">
-                  <div className="font-semibold text-slate-800">{act.action}</div>
-                  <div className="text-slate-500">{act.details}</div>
-                </div>
-              ))}
-            </div>
-          </div>
+          )}
         </div>
       </div>
+
+      {/* Admin / Service Manager Salesperson Performance Table */}
+      {isPrivileged && salespersonLeaderboard && (
+        <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+          <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+            <h2 className="font-display text-sm font-bold text-slate-900">
+              Salesperson Performance Summary
+            </h2>
+            {user.role === 'admin' && (
+              <button
+                onClick={() => onNavigate('team')}
+                className="text-xs font-semibold text-teal-700 hover:text-teal-900"
+              >
+                Manage Accounts →
+              </button>
+            )}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs sm:text-sm">
+              <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-bold uppercase text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">Salesperson</th>
+                  <th className="px-4 py-3 text-center">Total</th>
+                  <th className="px-4 py-3 text-center">Confirmed</th>
+                  <th className="px-4 py-3 text-center">Cancelled</th>
+                  <th className="px-4 py-3 text-right">Revenue</th>
+                  <th className="px-4 py-3 text-right">Points</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {salespersonLeaderboard.map((sp) => (
+                  <tr key={sp.user_id} className="hover:bg-slate-50/60">
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-slate-900">{sp.name}</div>
+                      <div className="text-[11px] text-slate-500">{sp.email}</div>
+                    </td>
+                    <td className="px-4 py-3 text-center font-bold">{sp.total_bookings}</td>
+                    <td className="px-4 py-3 text-center font-semibold text-emerald-700">
+                      {sp.confirmed_bookings}
+                    </td>
+                    <td className="px-4 py-3 text-center font-semibold text-rose-600">
+                      {sp.cancelled_bookings > 0 ? (
+                        <span className="inline-flex items-center gap-1">
+                          <XCircle className="h-3.5 w-3.5" /> {sp.cancelled_bookings}
+                        </span>
+                      ) : (
+                        0
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right font-bold text-slate-900">
+                      {formatINR(sp.total_revenue)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-bold text-amber-700">
+                      {sp.total_points} pts
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

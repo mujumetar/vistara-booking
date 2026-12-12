@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
-import { X, IndianRupee } from 'lucide-react';
-import { Booking } from '../types';
-import { formatINR } from '../lib/format';
+import React, { useEffect, useState } from 'react';
+import { X, IndianRupee, Receipt } from 'lucide-react';
+import type { Booking, PaymentRecord } from '../types';
+import { formatDate, formatINR } from '../lib/format';
 import { api } from '../lib/api';
 
 interface PaymentModalProps {
@@ -11,16 +11,21 @@ interface PaymentModalProps {
 }
 
 export function PaymentModal({ booking, onClose, onSaved }: PaymentModalProps) {
-  const balance = Math.max(0, booking.total_amount - booking.amount_paid);
-  const [amount, setAmount] = useState<number>(balance > 0 ? balance : booking.token_required);
-  const [paymentType, setPaymentType] = useState<
-    'Token Advance' | 'Balance Payment' | 'Full Payment' | 'Addon' | 'Refund'
-  >(booking.amount_paid === 0 ? 'Token Advance' : 'Balance Payment');
-  const [method, setMethod] = useState<'PayU' | 'UPI' | 'Bank Transfer' | 'Cash'>('UPI');
+  const [amount, setAmount] = useState<number>(Math.max(1000, booking.balance_amount));
+  const [paymentDate, setPaymentDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [method, setMethod] = useState<'UPI' | 'PayU' | 'Bank Transfer' | 'Cash'>('UPI');
   const [transactionRef, setTransactionRef] = useState('');
   const [notes, setNotes] = useState('');
+  const [history, setHistory] = useState<PaymentRecord[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    api
+      .getBooking(booking.id)
+      .then((res) => setHistory(res.payments || []))
+      .catch(() => {});
+  }, [booking.id]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -30,7 +35,7 @@ export function PaymentModal({ booking, onClose, onSaved }: PaymentModalProps) {
       await api.createPayment({
         booking_id: booking.id,
         amount: Number(amount),
-        payment_type: paymentType,
+        payment_date: paymentDate,
         method,
         transaction_ref: transactionRef,
         notes,
@@ -44,14 +49,14 @@ export function PaymentModal({ booking, onClose, onSaved }: PaymentModalProps) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-2xl bg-white shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+      <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div>
-            <h3 className="font-display text-base font-bold text-slate-900">Record Payment</h3>
-            <p className="text-xs text-slate-500">
-              {booking.booking_ref} · {booking.customer_name}
-            </p>
+            <h3 className="font-display text-base font-bold text-slate-900">
+              Update Payment · {booking.booking_ref}
+            </h3>
+            <p className="text-xs text-slate-500">{booking.customer_name}</p>
           </div>
           <button
             onClick={onClose}
@@ -64,16 +69,16 @@ export function PaymentModal({ booking, onClose, onSaved }: PaymentModalProps) {
         <form onSubmit={handleSubmit} className="space-y-4 p-5">
           <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-50 p-3 text-center text-xs">
             <div>
-              <div className="text-slate-500">Total</div>
+              <div className="text-slate-500">Total Amount</div>
               <div className="font-bold text-slate-900">{formatINR(booking.total_amount)}</div>
             </div>
             <div>
-              <div className="text-slate-500">Paid</div>
-              <div className="font-bold text-emerald-700">{formatINR(booking.amount_paid)}</div>
+              <div className="text-slate-500">Advance Paid</div>
+              <div className="font-bold text-emerald-700">{formatINR(booking.advance_paid)}</div>
             </div>
             <div>
-              <div className="text-slate-500">Balance</div>
-              <div className="font-bold text-rose-600">{formatINR(balance)}</div>
+              <div className="text-slate-500">Balance Due</div>
+              <div className="font-bold text-rose-600">{formatINR(booking.balance_amount)}</div>
             </div>
           </div>
 
@@ -83,56 +88,46 @@ export function PaymentModal({ booking, onClose, onSaved }: PaymentModalProps) {
             </div>
           )}
 
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">Amount (₹)</label>
-            <div className="relative">
-              <IndianRupee className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">
+                Payment Amount (₹) *
+              </label>
+              <div className="relative">
+                <IndianRupee className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={amount}
+                  onChange={(e) => setAmount(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm font-semibold focus:border-teal-600 focus:outline-none"
+                />
+              </div>
+              {booking.balance_amount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setAmount(booking.balance_amount)}
+                  className="mt-1 rounded bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-100"
+                >
+                  Set Full Balance ({formatINR(booking.balance_amount)})
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">
+                Payment Date *
+              </label>
               <input
-                type="number"
-                min={1}
+                type="date"
                 required
-                value={amount}
-                onChange={(e) => setAmount(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm font-semibold focus:border-teal-600 focus:outline-none"
+                value={paymentDate}
+                onChange={(e) => setPaymentDate(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
               />
             </div>
-            <div className="mt-1.5 flex gap-2">
-              {booking.token_required > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setAmount(booking.token_required)}
-                  className="rounded bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
-                >
-                  Token ({formatINR(booking.token_required)})
-                </button>
-              )}
-              {balance > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setAmount(balance)}
-                  className="rounded bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800 hover:bg-teal-100"
-                >
-                  Full Balance ({formatINR(balance)})
-                </button>
-              )}
-            </div>
-          </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Payment Type</label>
-              <select
-                value={paymentType}
-                onChange={(e) => setPaymentType(e.target.value as typeof paymentType)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
-              >
-                <option value="Token Advance">Token Advance</option>
-                <option value="Balance Payment">Balance Payment</option>
-                <option value="Full Payment">Full Payment</option>
-                <option value="Addon">Addon</option>
-                <option value="Refund">Refund</option>
-              </select>
-            </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Method</label>
               <select
@@ -143,49 +138,69 @@ export function PaymentModal({ booking, onClose, onSaved }: PaymentModalProps) {
                 <option value="UPI">UPI (GPay / PhonePe)</option>
                 <option value="PayU">PayU Gateway</option>
                 <option value="Bank Transfer">Bank Transfer (IMPS/NEFT)</option>
-                <option value="Cash">Cash (Goa Office / Coordinator)</option>
+                <option value="Cash">Cash</option>
               </select>
             </div>
-          </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">
-              UTR / Transaction Reference
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. UPI-432198761234 or PAYU-88192"
-              value={transactionRef}
-              onChange={(e) => setTransactionRef(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
-            />
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">
+                Transaction Ref / UTR
+              </label>
+              <input
+                type="text"
+                placeholder="UPI-4321..."
+                value={transactionRef}
+                onChange={(e) => setTransactionRef(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+              />
+            </div>
           </div>
 
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">Notes</label>
             <input
               type="text"
-              placeholder="Optional payment note"
+              placeholder="e.g. Second installment collected"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
             />
           </div>
 
+          {history.length > 0 && (
+            <div className="rounded-xl border border-slate-200 p-3">
+              <div className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase text-slate-500">
+                <Receipt className="h-3.5 w-3.5 text-teal-600" />
+                Payment History
+              </div>
+              <div className="space-y-1.5 text-xs">
+                {history.map((p) => (
+                  <div key={p.id} className="flex items-center justify-between border-b border-slate-100 pb-1 last:border-0">
+                    <div>
+                      <span className="font-mono font-semibold text-slate-700">{p.receipt_no}</span> ·{' '}
+                      <span>{formatDate(p.payment_date)}</span> ({p.method})
+                    </div>
+                    <span className="font-bold text-emerald-700">{formatINR(p.amount)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+              className="rounded-xl bg-teal-700 px-5 py-2 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
             >
-              {saving ? 'Saving...' : 'Save Receipt'}
+              {saving ? 'Recording...' : 'Record Payment'}
             </button>
           </div>
         </form>

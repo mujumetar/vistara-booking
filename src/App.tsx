@@ -2,97 +2,83 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   CalendarCheck2,
-  Users,
-  Package,
-  Building2,
   IndianRupee,
-  Globe,
-  RefreshCw,
+  Mail,
+  Users,
+  LogOut,
+  Plus,
   Menu,
   X,
-  Plus,
+  RefreshCw,
+  CheckCircle2,
+  BellRing,
   Compass,
   ArrowLeft,
 } from 'lucide-react';
-import {
+import type {
   Booking,
-  Coordinator,
-  DashboardSummary,
-  Lead,
-  Payment,
-  TourPackage,
-  Vendor,
+  DashboardResponse,
+  PackageTemplate,
+  PaymentRecord,
+  UserAccount,
 } from './types';
-import { api } from './lib/api';
+import { api, getStoredToken, setStoredToken } from './lib/api';
+import { getRoleLabel } from './lib/format';
 import { VistaraLogo } from './components/VistaraLogo';
+import { LoginView } from './components/LoginView';
 import { DashboardView } from './components/DashboardView';
 import { BookingsView } from './components/BookingsView';
-import { LeadsView } from './components/LeadsView';
-import { PackagesView } from './components/PackagesView';
-import { OperationsView } from './components/OperationsView';
 import { PaymentsView } from './components/PaymentsView';
-import { BookingModal } from './components/BookingModal';
+import { EmailsAndRemindersView } from './components/EmailsAndRemindersView';
+import { TeamManagementView } from './components/TeamManagementView';
+import { BookingFormModal } from './components/BookingFormModal';
 import { PaymentModal } from './components/PaymentModal';
-import { VoucherModal } from './components/VoucherModal';
-import { CustomerPortal } from './components/CustomerPortal';
 
-type TabKey = 'dashboard' | 'bookings' | 'leads' | 'packages' | 'operations' | 'payments';
+type TabKey = 'dashboard' | 'bookings' | 'payments' | 'emails' | 'team';
 
-type AppRoute =
-  | { kind: 'admin'; tab: TabKey }
-  | { kind: 'customer'; mode: 'packages' | 'track' }
-  | { kind: 'not_found'; path: string };
+type AppRoute = { kind: 'tab'; tab: TabKey } | { kind: 'not_found'; path: string };
 
 function resolveRoute(pathname: string): AppRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
   switch (clean) {
     case '/':
     case '/dashboard':
-      return { kind: 'admin', tab: 'dashboard' };
+      return { kind: 'tab', tab: 'dashboard' };
     case '/bookings':
-      return { kind: 'admin', tab: 'bookings' };
-    case '/leads':
-      return { kind: 'admin', tab: 'leads' };
-    case '/packages':
-      return { kind: 'admin', tab: 'packages' };
-    case '/operations':
-      return { kind: 'admin', tab: 'operations' };
+      return { kind: 'tab', tab: 'bookings' };
     case '/payments':
-      return { kind: 'admin', tab: 'payments' };
-    case '/book':
-    case '/portal':
-      return { kind: 'customer', mode: 'packages' };
-    case '/track':
-      return { kind: 'customer', mode: 'track' };
+      return { kind: 'tab', tab: 'payments' };
+    case '/emails':
+    case '/reminders':
+      return { kind: 'tab', tab: 'emails' };
+    case '/team':
+      return { kind: 'tab', tab: 'team' };
     default:
       return { kind: 'not_found', path: pathname };
   }
 }
 
-function pathForAdminTab(tab: TabKey): string {
-  return tab === 'dashboard' ? '/' : `/${tab}`;
-}
-
 export function App() {
+  const [user, setUser] = useState<UserAccount | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [route, setRoute] = useState<AppRoute>(() => resolveRoute(window.location.pathname));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
+  const [dashboard, setDashboard] = useState<DashboardResponse | null>(null);
   const [bookings, setBookings] = useState<Booking[]>([]);
-  const [leads, setLeads] = useState<Lead[]>([]);
-  const [packages, setPackages] = useState<TourPackage[]>([]);
-  const [vendors, setVendors] = useState<Vendor[]>([]);
-  const [coordinators, setCoordinators] = useState<Coordinator[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [templates, setTemplates] = useState<PackageTemplate[]>([]);
+  const [loading, setLoading] = useState(false);
 
+  // Modals & Email Toast
   const [bookingModalTarget, setBookingModalTarget] = useState<Booking | null | undefined>(
     undefined
   );
   const [paymentModalBooking, setPaymentModalBooking] = useState<Booking | null>(null);
-  const [voucherBooking, setVoucherBooking] = useState<(Booking & { payments?: Payment[] }) | null>(
-    null
-  );
+  const [emailToast, setEmailToast] = useState<{
+    bookingRef: string;
+    emails: Array<{ email_type: string; recipient_email: string; delivery_status: string }>;
+  } | null>(null);
 
   const navigate = useCallback((path: string) => {
     if (window.location.pathname !== path) {
@@ -102,103 +88,99 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const onPopState = () => setRoute(resolveRoute(window.location.pathname));
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [dash, bks, lds, pkgs, vnds, coords, pays] = await Promise.all([
-        api.getDashboard(),
-        api.getBookings(),
-        api.getLeads(),
-        api.getPackages(),
-        api.getVendors(),
-        api.getCoordinators(),
-        api.getPayments(),
-      ]);
-      setDashboard(dash);
-      setBookings(bks);
-      setLeads(lds);
-      setPackages(pkgs);
-      setVendors(vnds);
-      setCoordinators(coords);
-      setPayments(pays);
-    } finally {
-      setLoading(false);
-    }
+    const onPop = () => setRoute(resolveRoute(window.location.pathname));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
   }, []);
 
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
-
-  async function openVoucher(booking: Booking) {
-    try {
-      const full = await api.getBooking(booking.id);
-      setVoucherBooking(full);
-    } catch {
-      setVoucherBooking(booking);
+    const token = getStoredToken();
+    if (!token) {
+      setAuthChecking(false);
+      return;
     }
+    api
+      .me()
+      .then((u) => setUser(u))
+      .catch(() => setStoredToken(''))
+      .finally(() => setAuthChecking(false));
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    try {
+      const [dash, bks, pays, tpls] = await Promise.all([
+        api.getDashboard(),
+        api.getBookings(),
+        api.getPayments(),
+        api.getTemplates(),
+      ]);
+      setDashboard(dash);
+      setBookings(bks);
+      setPayments(pays);
+      setTemplates(tpls);
+    } finally {
+      setLoading(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (user) loadAll();
+  }, [user, loadAll]);
+
+  function handleLogout() {
+    setStoredToken('');
+    setUser(null);
+    setDashboard(null);
+    setBookings([]);
+    setPayments([]);
+    navigate('/');
   }
 
-  if (route.kind === 'not_found') {
+  if (authChecking) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 text-center">
-        <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-8 shadow-sm space-y-4">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-500 via-teal-600 to-amber-500 text-white">
-            <Compass className="h-7 w-7" />
-          </div>
-          <div className="font-mono text-xs font-bold uppercase tracking-widest text-amber-600">
-            404 · Page Not Found
-          </div>
-          <h1 className="font-display text-2xl font-extrabold text-slate-900">
-            We couldn&apos;t find that route
-          </h1>
-          <p className="text-sm text-slate-600">
-            The path <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">{route.path}</code>{' '}
-            does not exist in Vistara Holidays BMS.
-          </p>
-          <div className="flex flex-col gap-2 pt-2 sm:flex-row">
-            <button
-              onClick={() => navigate('/')}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              Staff Dashboard
-            </button>
-            <button
-              onClick={() => navigate('/book')}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <Globe className="h-4 w-4" />
-              Customer Portal
-            </button>
-          </div>
-        </div>
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm font-semibold text-slate-600">
+        Loading Vistara Holidays BMS...
       </div>
     );
   }
 
-  if (route.kind === 'customer') {
+  if (!user) {
     return (
-      <CustomerPortal
-        initialMode={route.mode}
-        onModeChange={(mode) => navigate(mode === 'track' ? '/track' : '/book')}
-        onSwitchToAdmin={() => {
+      <LoginView
+        onLoggedIn={(u) => {
+          setUser(u);
           navigate('/');
-          loadAll();
         }}
       />
     );
   }
 
-  const activeTab = route.tab;
-  const setActiveTab = (tab: TabKey) => navigate(pathForAdminTab(tab));
+  if (route.kind === 'not_found') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4 text-center">
+        <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-8 shadow-sm space-y-4">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-700 text-white">
+            <Compass className="h-6 w-6" />
+          </div>
+          <div className="font-mono text-xs font-bold uppercase text-amber-600">404 · Page Not Found</div>
+          <h1 className="font-display text-xl font-bold text-slate-900">Route does not exist</h1>
+          <p className="text-xs text-slate-500">Path: {route.path}</p>
+          <button
+            onClick={() => navigate('/')}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Dashboard
+          </button>
+        </div>
+      </div>
+    );
+  }
 
-  const openLeadsCount = leads.filter((l) => !['Converted', 'Lost'].includes(l.stage)).length;
+  const isPrivileged = user.role === 'admin' || user.role === 'service_manager';
+  const unreadReminders = dashboard?.unreadRemindersCount ?? 0;
 
   const navItems: Array<{
     key: TabKey;
@@ -210,24 +192,40 @@ export function App() {
     { key: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
     {
       key: 'bookings',
-      label: 'Bookings',
+      label: user.role === 'salesperson' ? 'My Bookings' : 'All Bookings',
       shortLabel: 'Bookings',
       icon: CalendarCheck2,
       badge: bookings.length,
     },
-    {
-      key: 'leads',
-      label: 'Leads & CRM',
-      shortLabel: 'Leads',
-      icon: Users,
-      badge: openLeadsCount,
-    },
-    { key: 'packages', label: 'Packages', shortLabel: 'Packages', icon: Package },
-    { key: 'operations', label: 'Hotels & Dispatch', shortLabel: 'Dispatch', icon: Building2 },
-    { key: 'payments', label: 'Payments Ledger', shortLabel: 'Payments', icon: IndianRupee },
+    { key: 'payments', label: 'Payment Tracking', shortLabel: 'Payments', icon: IndianRupee },
   ];
 
-  const bottomTabs = navItems.slice(0, 4);
+  if (isPrivileged) {
+    navItems.push({
+      key: 'emails',
+      label: 'Emails & Reminders',
+      shortLabel: 'Alerts',
+      icon: Mail,
+      badge: unreadReminders,
+    });
+  }
+  if (user.role === 'admin') {
+    navItems.push({
+      key: 'team',
+      label: 'Staff Accounts',
+      shortLabel: 'Team',
+      icon: Users,
+    });
+  }
+
+  const activeTab =
+    !isPrivileged && (route.tab === 'emails' || route.tab === 'team')
+      ? 'dashboard'
+      : user.role !== 'admin' && route.tab === 'team'
+      ? 'dashboard'
+      : route.tab;
+
+  const setActiveTab = (tab: TabKey) => navigate(tab === 'dashboard' ? '/' : `/${tab}`);
 
   return (
     <div className="flex min-h-screen bg-slate-50">
@@ -259,7 +257,7 @@ export function App() {
                   {item.badge !== undefined && item.badge > 0 && (
                     <span
                       className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                        active ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-300'
+                        active ? 'bg-white/20 text-white' : 'bg-amber-500 text-slate-950'
                       }`}
                     >
                       {item.badge}
@@ -271,55 +269,61 @@ export function App() {
           </nav>
         </div>
 
-        <div className="space-y-2 border-t border-slate-800 pt-4">
-          <button
-            onClick={() => navigate('/book')}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-3.5 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
-          >
-            <Globe className="h-4 w-4" />
-            Open Customer Portal
-          </button>
-          <div className="px-2 text-[11px] text-slate-400">
-            Logged in: <span className="font-semibold text-slate-200">Mirza Saghir (Admin)</span>
+        <div className="space-y-3 border-t border-slate-800 pt-4">
+          <div className="rounded-xl bg-slate-800/80 p-3 text-xs">
+            <div className="font-bold text-white truncate">{user.name}</div>
+            <div className="text-cyan-300">{getRoleLabel(user.role)}</div>
           </div>
+          <button
+            onClick={handleLogout}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sign Out
+          </button>
         </div>
       </aside>
 
-      {/* Main Column */}
+      {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Topbar */}
         <header className="no-print sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-3 py-2.5 backdrop-blur sm:px-6 sm:py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              aria-label="Toggle Menu"
               className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
             >
               {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
             </button>
             <div className="flex items-center gap-2 lg:hidden">
               <VistaraLogo compact />
-              <span className="font-display text-sm font-extrabold tracking-tight text-slate-900">
-                VISTARA <span className="text-amber-500">BMS</span>
-              </span>
+              <div className="leading-tight">
+                <div className="font-display text-xs font-extrabold text-slate-900">
+                  VISTARA BMS
+                </div>
+                <div className="text-[10px] font-semibold text-teal-700">
+                  {getRoleLabel(user.role)}
+                </div>
+              </div>
             </div>
             <div className="hidden text-xs font-medium text-slate-500 lg:block">
-              Client System for <strong className="text-teal-800">vistaraholiday.in</strong> · Goa
-              &amp; Manali Tours
+              Vistara Holidays Centralized Booking Management ·{' '}
+              <strong className="text-teal-800">{getRoleLabel(user.role)} Mode</strong>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-            <button
-              onClick={() => navigate('/book')}
-              className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 lg:hidden"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              <span className="hidden xs:inline sm:inline">Portal</span>
-            </button>
+            {isPrivileged && unreadReminders > 0 && (
+              <button
+                onClick={() => setActiveTab('emails')}
+                className="inline-flex items-center gap-1 rounded-xl bg-amber-100 px-2.5 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-200"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                <span>{unreadReminders}</span>
+              </button>
+            )}
             <button
               onClick={loadAll}
-              title="Refresh Live Data"
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 p-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 sm:px-3 sm:py-1.5"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -327,15 +331,15 @@ export function App() {
             </button>
             <button
               onClick={() => setBookingModalTarget(null)}
-              className="inline-flex items-center gap-1 rounded-xl bg-teal-700 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-teal-800"
+              className="inline-flex items-center gap-1 rounded-xl bg-teal-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-800"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Booking</span>
+              <span>New Booking</span>
             </button>
           </div>
         </header>
 
-        {/* Mobile Full Drawer */}
+        {/* Mobile Drawer */}
         {mobileMenuOpen && (
           <div className="no-print border-b border-slate-200 bg-slate-900 p-3 text-white lg:hidden">
             <div className="grid grid-cols-2 gap-2">
@@ -358,25 +362,57 @@ export function App() {
                       <Icon className="h-4 w-4" />
                       {item.label}
                     </span>
-                    {item.badge !== undefined && item.badge > 0 && (
-                      <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px]">
-                        {item.badge}
-                      </span>
-                    )}
                   </button>
                 );
               })}
             </div>
             <button
-              onClick={() => {
-                setMobileMenuOpen(false);
-                navigate('/book');
-              }}
-              className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 py-2.5 text-xs font-bold text-slate-950"
+              onClick={handleLogout}
+              className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 py-2 text-xs font-semibold text-slate-200"
             >
-              <Globe className="h-4 w-4" />
-              Switch to Customer Booking Portal
+              <LogOut className="h-3.5 w-3.5" />
+              Sign Out ({user.name})
             </button>
+          </div>
+        )}
+
+        {/* Automated Email Dispatch Toast */}
+        {emailToast && (
+          <div className="mx-3.5 mt-3.5 flex flex-col justify-between gap-2 rounded-2xl border border-emerald-300 bg-emerald-50 p-4 text-xs text-emerald-950 shadow-xs sm:mx-6 sm:flex-row sm:items-center">
+            <div className="flex items-start gap-2.5">
+              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
+              <div>
+                <div className="font-bold text-sm">
+                  Booking {emailToast.bookingRef} Submitted &amp; Permanently Locked!
+                </div>
+                <div className="mt-0.5 text-emerald-800">
+                  {emailToast.emails.map((e, i) => (
+                    <span key={i} className="mr-3 inline-block">
+                      ✓ <strong>{e.email_type.replace(/_/g, ' ')}</strong> → {e.recipient_email} ({e.delivery_status})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              {isPrivileged && (
+                <button
+                  onClick={() => {
+                    setEmailToast(null);
+                    setActiveTab('emails');
+                  }}
+                  className="rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white"
+                >
+                  Inspect Emails
+                </button>
+              )}
+              <button
+                onClick={() => setEmailToast(null)}
+                className="rounded-lg border border-emerald-300 px-3 py-1.5 font-semibold"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 
@@ -384,57 +420,43 @@ export function App() {
         <main className="flex-1 p-3.5 pb-24 sm:p-6 lg:pb-6">
           {activeTab === 'dashboard' && (
             <DashboardView
+              user={user}
               data={dashboard}
               onNewBooking={() => setBookingModalTarget(null)}
-              onViewVoucher={openVoucher}
+              onOpenBooking={(b) => setBookingModalTarget(b)}
               onRecordPayment={(b) => setPaymentModalBooking(b)}
+              onRefresh={loadAll}
               onNavigate={(tab) => setActiveTab(tab as TabKey)}
             />
           )}
           {activeTab === 'bookings' && (
             <BookingsView
               bookings={bookings}
+              userRole={user.role}
               onRefresh={loadAll}
               onNewBooking={() => setBookingModalTarget(null)}
-              onEditBooking={(b) => setBookingModalTarget(b)}
-              onViewVoucher={openVoucher}
+              onOpenBooking={(b) => setBookingModalTarget(b)}
               onRecordPayment={(b) => setPaymentModalBooking(b)}
-            />
-          )}
-          {activeTab === 'leads' && (
-            <LeadsView
-              leads={leads}
-              packages={packages}
-              coordinators={coordinators}
-              onRefresh={loadAll}
-              onConverted={() => {
-                loadAll();
-                setActiveTab('bookings');
-              }}
-            />
-          )}
-          {activeTab === 'packages' && (
-            <PackagesView packages={packages} onRefresh={loadAll} />
-          )}
-          {activeTab === 'operations' && (
-            <OperationsView
-              vendors={vendors}
-              coordinators={coordinators}
-              onRefresh={loadAll}
             />
           )}
           {activeTab === 'payments' && (
             <PaymentsView
               payments={payments}
               bookings={bookings}
+              userRole={user.role}
               onRecordPayment={(b) => setPaymentModalBooking(b)}
             />
           )}
+          {activeTab === 'emails' && isPrivileged && <EmailsAndRemindersView />}
+          {activeTab === 'team' && user.role === 'admin' && <TeamManagementView />}
         </main>
 
         {/* Mobile Bottom Tab Bar */}
-        <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-slate-200 bg-white/95 px-1 py-1.5 backdrop-blur lg:hidden">
-          {bottomTabs.map((item) => {
+        <nav
+          className="no-print fixed bottom-0 left-0 right-0 z-30 grid border-t border-slate-200 bg-white/95 px-1 py-1.5 backdrop-blur lg:hidden"
+          style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
+        >
+          {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.key;
             return (
@@ -451,38 +473,28 @@ export function App() {
                 <Icon className={`h-5 w-5 ${active ? 'stroke-[2.4]' : ''}`} />
                 <span>{item.shortLabel}</span>
                 {item.badge !== undefined && item.badge > 0 && (
-                  <span className="absolute right-2.5 top-0.5 rounded-full bg-amber-500 px-1 text-[9px] font-bold text-slate-950">
+                  <span className="absolute right-2 top-0.5 rounded-full bg-amber-500 px-1 text-[9px] font-bold text-slate-950">
                     {item.badge}
                   </span>
                 )}
               </button>
             );
           })}
-          <button
-            onClick={() => {
-              setActiveTab(activeTab === 'payments' ? 'operations' : 'payments');
-              setMobileMenuOpen(false);
-            }}
-            className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-1 text-[10px] font-semibold ${
-              activeTab === 'payments' || activeTab === 'operations'
-                ? 'text-teal-700'
-                : 'text-slate-500'
-            }`}
-          >
-            <IndianRupee className="h-5 w-5" />
-            <span>{activeTab === 'operations' ? 'Dispatch' : 'Ledger'}</span>
-          </button>
         </nav>
       </div>
 
-      {/* Modals */}
+      {/* Booking Form / Locked View Modal */}
       {bookingModalTarget !== undefined && (
-        <BookingModal
+        <BookingFormModal
           booking={bookingModalTarget}
-          packages={packages}
-          vendors={vendors}
-          coordinators={coordinators}
+          userRole={user.role}
+          templates={templates}
           onClose={() => setBookingModalTarget(undefined)}
+          onCreatedWithEmails={(res) => {
+            setBookingModalTarget(undefined);
+            setEmailToast(res);
+            loadAll();
+          }}
           onSaved={() => {
             setBookingModalTarget(undefined);
             loadAll();
@@ -490,7 +502,8 @@ export function App() {
         />
       )}
 
-      {paymentModalBooking && (
+      {/* Payment Modal (Service Manager / Admin) */}
+      {paymentModalBooking && isPrivileged && (
         <PaymentModal
           booking={paymentModalBooking}
           onClose={() => setPaymentModalBooking(null)}
@@ -499,10 +512,6 @@ export function App() {
             loadAll();
           }}
         />
-      )}
-
-      {voucherBooking && (
-        <VoucherModal booking={voucherBooking} onClose={() => setVoucherBooking(null)} />
       )}
     </div>
   );
