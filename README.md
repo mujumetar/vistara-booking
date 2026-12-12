@@ -17,7 +17,7 @@ Full-stack Travel Booking Management System (BMS) and Customer Booking & Trackin
 
 ## Tech Stack
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Lucide Icons, Vite
-- **Backend**: Express 4, Node.js built-in SQLite (`node:sqlite` persisted to `data/vistara.db`)
+- **Backend**: Express 4, zero-dependency JSON persistence store (`data/vistara-store.json` locally, `/tmp/vistara-store.json` on Vercel Serverless)
 
 ## Running Locally
 

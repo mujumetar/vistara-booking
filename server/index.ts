@@ -2,40 +2,14 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, initSchema, seedIfEmpty } from './db';
-
-initSchema();
-seedIfEmpty();
+import { getStore, saveStore, StoreBooking } from './store.js';
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
-function parseJson<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== 'string' || !raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function formatPackageRow(row: Record<string, unknown>) {
-  return {
-    ...row,
-    highlights: parseJson(row.highlights, []),
-    inclusions: parseJson(row.inclusions, []),
-    exclusions: parseJson(row.exclusions, []),
-    default_itinerary: parseJson(row.default_itinerary, []),
-  };
-}
-
-function formatBookingRow(row: Record<string, unknown>) {
-  return {
-    ...row,
-    addons: parseJson(row.addons_json, []),
-    itinerary: parseJson(row.itinerary_json, []),
-  };
+function nowIso(): string {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
 }
 
 function logActivity(
@@ -45,39 +19,46 @@ function logActivity(
   details: string,
   actor = 'Staff'
 ) {
-  db.prepare(
-    `INSERT INTO activity_logs (entity_type, entity_id, action, details, actor) VALUES (?, ?, ?, ?, ?)`
-  ).run(entityType, entityId, action, details, actor);
+  const store = getStore();
+  store.counters.activity += 1;
+  store.activity_logs.push({
+    id: store.counters.activity,
+    entity_type: entityType,
+    entity_id: entityId,
+    action,
+    details,
+    actor,
+    created_at: nowIso(),
+  });
 }
 
 function nextBookingRef(): string {
+  const store = getStore();
   const year = new Date().getFullYear();
-  const row = db.prepare(`SELECT COUNT(*) as c FROM bookings`).get() as { c: number };
-  let num = 1001 + row.c;
-  while (
-    db.prepare(`SELECT 1 FROM bookings WHERE booking_ref = ?`).get(`VH-${year}-${num}`)
-  ) {
+  let num = 1001 + store.bookings.length;
+  const existing = new Set(store.bookings.map((b) => b.booking_ref));
+  while (existing.has(`VH-${year}-${num}`)) {
     num += 1;
   }
   return `VH-${year}-${num}`;
 }
 
 function nextLeadCode(): string {
-  const row = db.prepare(`SELECT COUNT(*) as c FROM leads`).get() as { c: number };
-  let num = 1001 + row.c;
-  while (db.prepare(`SELECT 1 FROM leads WHERE lead_code = ?`).get(`LD-${num}`)) {
+  const store = getStore();
+  let num = 1001 + store.leads.length;
+  const existing = new Set(store.leads.map((l) => l.lead_code));
+  while (existing.has(`LD-${num}`)) {
     num += 1;
   }
   return `LD-${num}`;
 }
 
 function nextReceiptNo(): string {
+  const store = getStore();
   const year = new Date().getFullYear();
-  const row = db.prepare(`SELECT COUNT(*) as c FROM payments`).get() as { c: number };
-  let num = 501 + row.c;
-  while (
-    db.prepare(`SELECT 1 FROM payments WHERE receipt_no = ?`).get(`RCP-${year}-${num}`)
-  ) {
+  let num = 501 + store.payments.length;
+  const existing = new Set(store.payments.map((p) => p.receipt_no));
+  while (existing.has(`RCP-${year}-${num}`)) {
     num += 1;
   }
   return `RCP-${year}-${num}`;
@@ -111,22 +92,18 @@ function normalizePhoneDigits(phone: string): string {
 
 // Health
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'vistara-holidays-bms' });
+  res.json({ ok: true, service: 'vistara-holidays-bms', runtime: process.env.VERCEL ? 'vercel' : 'local' });
 });
 
 // Dashboard Summary
 app.get('/api/dashboard', (_req, res) => {
-  const allBookings = (
-    db.prepare(`SELECT * FROM bookings ORDER BY check_in ASC`).all() as Record<string, unknown>[]
-  ).map(formatBookingRow) as Array<Record<string, any>>;
-
-  const leads = db.prepare(`SELECT * FROM leads`).all() as Array<Record<string, any>>;
-  const recentPayments = db
-    .prepare(`SELECT * FROM payments ORDER BY paid_at DESC, id DESC LIMIT 6`)
-    .all();
-  const recentActivity = db
-    .prepare(`SELECT * FROM activity_logs ORDER BY id DESC LIMIT 10`)
-    .all();
+  const store = getStore();
+  const allBookings = [...store.bookings].sort((a, b) => a.check_in.localeCompare(b.check_in));
+  const leads = store.leads;
+  const recentPayments = [...store.payments]
+    .sort((a, b) => b.paid_at.localeCompare(a.paid_at) || b.id - a.id)
+    .slice(0, 6);
+  const recentActivity = [...store.activity_logs].sort((a, b) => b.id - a.id).slice(0, 10);
 
   const nonCancelled = allBookings.filter((b) => b.status !== 'Cancelled');
   const activeStatuses = new Set(['Token Paid', 'Confirmed', 'In Progress']);
@@ -193,201 +170,190 @@ app.get('/api/dashboard', (_req, res) => {
 
 // Packages
 app.get('/api/packages', (_req, res) => {
-  const rows = db.prepare(`SELECT * FROM packages ORDER BY id ASC`).all() as Record<string, unknown>[];
-  res.json(rows.map(formatPackageRow));
+  const store = getStore();
+  res.json([...store.packages].sort((a, b) => a.id - b.id));
 });
 
 app.post('/api/packages', (req, res) => {
+  const store = getStore();
   const p = req.body;
+  store.counters.package += 1;
+  const id = store.counters.package;
   const code =
     p.code?.trim() ||
     `${String(p.destination || 'TRP').slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-4)}`;
-  const info = db
-    .prepare(
-      `INSERT INTO packages (
-        code, name, destination, category, duration_nights, duration_days,
-        price_per_person, min_pax, token_per_person, hotel_tier,
-        highlights, inclusions, exclusions, default_itinerary, image_url, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      code,
-      p.name,
-      p.destination,
-      p.category || 'Custom',
-      Number(p.duration_nights || 2),
-      Number(p.duration_days || 3),
-      Number(p.price_per_person || 5555),
-      Number(p.min_pax || 2),
-      Number(p.token_per_person || 2500),
-      p.hotel_tier || '3-Star Resort',
-      JSON.stringify(p.highlights || []),
-      JSON.stringify(p.inclusions || []),
-      JSON.stringify(p.exclusions || []),
-      JSON.stringify(p.default_itinerary || []),
+  const pkg = {
+    id,
+    code,
+    name: p.name,
+    destination: p.destination,
+    category: p.category || 'Custom',
+    duration_nights: Number(p.duration_nights || 2),
+    duration_days: Number(p.duration_days || 3),
+    price_per_person: Number(p.price_per_person || 5555),
+    min_pax: Number(p.min_pax || 2),
+    token_per_person: Number(p.token_per_person || 2500),
+    hotel_tier: p.hotel_tier || '3-Star Resort',
+    highlights: Array.isArray(p.highlights) ? p.highlights : [],
+    inclusions: Array.isArray(p.inclusions) ? p.inclusions : [],
+    exclusions: Array.isArray(p.exclusions) ? p.exclusions : [],
+    default_itinerary: Array.isArray(p.default_itinerary) ? p.default_itinerary : [],
+    image_url:
       p.image_url ||
-        'https://images.unsplash.com/photo-1512343879784-a960bf40e7f2?auto=format&fit=crop&w=900&q=80',
-      p.is_active ?? 1
-    );
-  const created = db
-    .prepare(`SELECT * FROM packages WHERE id = ?`)
-    .get(Number(info.lastInsertRowid)) as Record<string, unknown>;
-  logActivity('package', Number(info.lastInsertRowid), 'Package Created', `Added package ${p.name}`);
-  res.status(201).json(formatPackageRow(created));
+      'https://images.unsplash.com/photo-1512343879784-a960bf40e7f2?auto=format&fit=crop&w=900&q=80',
+    is_active: p.is_active ?? 1,
+    created_at: nowIso(),
+  };
+  store.packages.push(pkg);
+  logActivity('package', id, 'Package Created', `Added package ${p.name}`);
+  saveStore();
+  res.status(201).json(pkg);
 });
 
 app.put('/api/packages/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
+  const idx = store.packages.findIndex((x) => x.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Package not found' });
   const p = req.body;
-  db.prepare(
-    `UPDATE packages SET
-      name = ?, destination = ?, category = ?, duration_nights = ?, duration_days = ?,
-      price_per_person = ?, min_pax = ?, token_per_person = ?, hotel_tier = ?,
-      highlights = ?, inclusions = ?, exclusions = ?, default_itinerary = ?,
-      image_url = ?, is_active = ?
-     WHERE id = ?`
-  ).run(
-    p.name,
-    p.destination,
-    p.category,
-    Number(p.duration_nights),
-    Number(p.duration_days),
-    Number(p.price_per_person),
-    Number(p.min_pax),
-    Number(p.token_per_person),
-    p.hotel_tier,
-    JSON.stringify(p.highlights || []),
-    JSON.stringify(p.inclusions || []),
-    JSON.stringify(p.exclusions || []),
-    JSON.stringify(p.default_itinerary || []),
-    p.image_url || '',
-    p.is_active ?? 1,
-    id
-  );
-  const updated = db.prepare(`SELECT * FROM packages WHERE id = ?`).get(id) as Record<string, unknown>;
-  res.json(formatPackageRow(updated));
+  store.packages[idx] = {
+    ...store.packages[idx],
+    name: p.name ?? store.packages[idx].name,
+    destination: p.destination ?? store.packages[idx].destination,
+    category: p.category ?? store.packages[idx].category,
+    duration_nights: Number(p.duration_nights ?? store.packages[idx].duration_nights),
+    duration_days: Number(p.duration_days ?? store.packages[idx].duration_days),
+    price_per_person: Number(p.price_per_person ?? store.packages[idx].price_per_person),
+    min_pax: Number(p.min_pax ?? store.packages[idx].min_pax),
+    token_per_person: Number(p.token_per_person ?? store.packages[idx].token_per_person),
+    hotel_tier: p.hotel_tier ?? store.packages[idx].hotel_tier,
+    highlights: p.highlights ?? store.packages[idx].highlights,
+    inclusions: p.inclusions ?? store.packages[idx].inclusions,
+    exclusions: p.exclusions ?? store.packages[idx].exclusions,
+    default_itinerary: p.default_itinerary ?? store.packages[idx].default_itinerary,
+    image_url: p.image_url ?? store.packages[idx].image_url,
+    is_active: p.is_active ?? store.packages[idx].is_active,
+  };
+  saveStore();
+  res.json(store.packages[idx]);
 });
 
 app.delete('/api/packages/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  db.prepare(`DELETE FROM packages WHERE id = ?`).run(id);
+  store.packages = store.packages.filter((p) => p.id !== id);
+  saveStore();
   res.json({ ok: true });
 });
 
 // Leads
 app.get('/api/leads', (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT l.*, p.name as package_name
-       FROM leads l
-       LEFT JOIN packages p ON p.id = l.package_id
-       ORDER BY l.id DESC`
-    )
-    .all();
+  const store = getStore();
+  const pkgMap = new Map(store.packages.map((p) => [p.id, p.name]));
+  const rows = [...store.leads]
+    .sort((a, b) => b.id - a.id)
+    .map((l) => ({
+      ...l,
+      package_name: l.package_id ? pkgMap.get(l.package_id) : undefined,
+    }));
   res.json(rows);
 });
 
 app.post('/api/leads', (req, res) => {
+  const store = getStore();
   const l = req.body;
+  store.counters.lead += 1;
+  const id = store.counters.lead;
   const leadCode = nextLeadCode();
-  const info = db
-    .prepare(
-      `INSERT INTO leads (
-        lead_code, customer_name, phone, whatsapp, email, origin_city,
-        preferred_language, source, package_id, destination, travel_date,
-        pax_count, budget_per_person, stage, notes, assigned_to
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      leadCode,
-      l.customer_name,
-      l.phone,
-      l.whatsapp || l.phone,
-      l.email || '',
-      l.origin_city || '',
-      l.preferred_language || 'Telugu',
-      l.source || 'WhatsApp',
-      l.package_id || null,
-      l.destination || 'Goa',
-      l.travel_date || '',
-      Number(l.pax_count || 2),
-      Number(l.budget_per_person || 0),
-      l.stage || 'New',
-      l.notes || '',
-      l.assigned_to || 'Sai Kiran Reddy'
-    );
-  const created = db
-    .prepare(
-      `SELECT l.*, p.name as package_name FROM leads l LEFT JOIN packages p ON p.id = l.package_id WHERE l.id = ?`
-    )
-    .get(Number(info.lastInsertRowid));
-  logActivity('lead', Number(info.lastInsertRowid), 'Lead Added', `${leadCode} — ${l.customer_name} (${l.destination})`);
-  res.status(201).json(created);
+  const now = nowIso();
+  const created = {
+    id,
+    lead_code: leadCode,
+    customer_name: l.customer_name,
+    phone: l.phone,
+    whatsapp: l.whatsapp || l.phone,
+    email: l.email || '',
+    origin_city: l.origin_city || '',
+    preferred_language: l.preferred_language || 'Telugu',
+    source: l.source || 'WhatsApp',
+    package_id: l.package_id || null,
+    destination: l.destination || 'Goa',
+    travel_date: l.travel_date || '',
+    pax_count: Number(l.pax_count || 2),
+    budget_per_person: Number(l.budget_per_person || 0),
+    stage: l.stage || 'New',
+    notes: l.notes || '',
+    assigned_to: l.assigned_to || 'Sai Kiran Reddy',
+    created_at: now,
+    updated_at: now,
+  };
+  store.leads.push(created);
+  logActivity('lead', id, 'Lead Added', `${leadCode} — ${l.customer_name} (${created.destination})`);
+  saveStore();
+  const pkg = created.package_id ? store.packages.find((p) => p.id === created.package_id) : undefined;
+  res.status(201).json({ ...created, package_name: pkg?.name });
 });
 
 app.put('/api/leads/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
+  const idx = store.leads.findIndex((x) => x.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Lead not found' });
   const l = req.body;
-  db.prepare(
-    `UPDATE leads SET
-      customer_name = ?, phone = ?, whatsapp = ?, email = ?, origin_city = ?,
-      preferred_language = ?, source = ?, package_id = ?, destination = ?,
-      travel_date = ?, pax_count = ?, budget_per_person = ?, stage = ?,
-      notes = ?, assigned_to = ?, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(
-    l.customer_name,
-    l.phone,
-    l.whatsapp || l.phone,
-    l.email || '',
-    l.origin_city || '',
-    l.preferred_language || 'Telugu',
-    l.source || 'WhatsApp',
-    l.package_id || null,
-    l.destination || 'Goa',
-    l.travel_date || '',
-    Number(l.pax_count || 2),
-    Number(l.budget_per_person || 0),
-    l.stage || 'New',
-    l.notes || '',
-    l.assigned_to || 'Sai Kiran Reddy',
-    id
-  );
-  const updated = db
-    .prepare(
-      `SELECT l.*, p.name as package_name FROM leads l LEFT JOIN packages p ON p.id = l.package_id WHERE l.id = ?`
-    )
-    .get(id);
-  res.json(updated);
+  store.leads[idx] = {
+    ...store.leads[idx],
+    customer_name: l.customer_name ?? store.leads[idx].customer_name,
+    phone: l.phone ?? store.leads[idx].phone,
+    whatsapp: l.whatsapp || l.phone || store.leads[idx].whatsapp,
+    email: l.email ?? store.leads[idx].email,
+    origin_city: l.origin_city ?? store.leads[idx].origin_city,
+    preferred_language: l.preferred_language ?? store.leads[idx].preferred_language,
+    source: l.source ?? store.leads[idx].source,
+    package_id: l.package_id !== undefined ? l.package_id : store.leads[idx].package_id,
+    destination: l.destination ?? store.leads[idx].destination,
+    travel_date: l.travel_date ?? store.leads[idx].travel_date,
+    pax_count: Number(l.pax_count ?? store.leads[idx].pax_count),
+    budget_per_person: Number(l.budget_per_person ?? store.leads[idx].budget_per_person),
+    stage: l.stage ?? store.leads[idx].stage,
+    notes: l.notes ?? store.leads[idx].notes,
+    assigned_to: l.assigned_to ?? store.leads[idx].assigned_to,
+    updated_at: nowIso(),
+  };
+  saveStore();
+  const pkg = store.leads[idx].package_id
+    ? store.packages.find((p) => p.id === store.leads[idx].package_id)
+    : undefined;
+  res.json({ ...store.leads[idx], package_name: pkg?.name });
 });
 
 app.delete('/api/leads/:id', (req, res) => {
-  db.prepare(`DELETE FROM leads WHERE id = ?`).run(Number(req.params.id));
+  const store = getStore();
+  const id = Number(req.params.id);
+  store.leads = store.leads.filter((l) => l.id !== id);
+  saveStore();
   res.json({ ok: true });
 });
 
 app.post('/api/leads/:id/convert', (req, res) => {
+  const store = getStore();
   const leadId = Number(req.params.id);
-  const lead = db.prepare(`SELECT * FROM leads WHERE id = ?`).get(leadId) as Record<string, any>;
+  const lead = store.leads.find((l) => l.id === leadId);
   if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
   const pkg = lead.package_id
-    ? (db.prepare(`SELECT * FROM packages WHERE id = ?`).get(lead.package_id) as Record<string, any>)
-    : (db
-        .prepare(`SELECT * FROM packages WHERE destination = ? LIMIT 1`)
-        .get(lead.destination) as Record<string, any>);
+    ? store.packages.find((p) => p.id === lead.package_id)
+    : store.packages.find((p) => p.destination === lead.destination);
 
   const checkIn =
-    lead.travel_date ||
-    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-  const nights = pkg ? Number(pkg.duration_nights) : 3;
-  const checkOutDate = new Date(checkIn);
+    lead.travel_date || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  const nights = pkg ? pkg.duration_nights : 3;
+  const checkOutDate = new Date(`${checkIn}T00:00:00`);
   checkOutDate.setDate(checkOutDate.getDate() + nights);
   const checkOut = checkOutDate.toISOString().slice(0, 10);
 
   const adults = Number(lead.pax_count || 2);
-  const basePrice = pkg ? Number(pkg.price_per_person) : Number(lead.budget_per_person || 5555);
-  const tokenPerPax = pkg ? Number(pkg.token_per_person) : 2500;
+  const basePrice = pkg ? pkg.price_per_person : Number(lead.budget_per_person || 5555);
+  const tokenPerPax = pkg ? pkg.token_per_person : 2500;
   const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
     adults,
     children: 0,
@@ -398,68 +364,79 @@ app.post('/api/leads/:id/convert', (req, res) => {
     token_per_pax: tokenPerPax,
   });
 
+  store.counters.booking += 1;
+  const id = store.counters.booking;
   const bookingRef = nextBookingRef();
-  const info = db
-    .prepare(
-      `INSERT INTO bookings (
-        booking_ref, lead_id, package_id, package_name, destination,
-        customer_name, phone, whatsapp, email, origin_city, preferred_language,
-        adults, children, check_in, check_out, room_count,
-        hotel_name, meal_plan, transport_mode, coordinator_name,
-        base_price_per_pax, addons_json, addons_total, discount_code, discount_amount,
-        gst_percent, total_amount, token_required, amount_paid, status,
-        special_requests, itinerary_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, '', 0, 0, ?, ?, 0, 'Quoted', ?, ?)`
-    )
-    .run(
-      bookingRef,
-      lead.id,
-      pkg ? pkg.id : null,
-      pkg ? pkg.name : `${lead.destination} Custom Package`,
-      lead.destination,
-      lead.customer_name,
-      lead.phone,
-      lead.whatsapp || lead.phone,
-      lead.email || '',
-      lead.origin_city || '',
-      lead.preferred_language || 'Telugu',
-      adults,
-      checkIn,
-      checkOut,
-      Math.max(1, Math.ceil(adults / 3)),
-      pkg?.destination === 'Manali' ? 'Snow Crest Mountain View Resort' : 'Sea Breeze Calangute Resort',
-      'MAP (Breakfast & Dinner)',
-      pkg?.destination === 'Manali' ? 'Delhi–Manali–Delhi AC Volvo' : 'Airport/Station Pickup & Drop',
-      lead.assigned_to || 'Sai Kiran Reddy',
-      basePrice,
-      addonsTotal,
-      totalAmount,
-      tokenRequired,
-      lead.notes || '',
-      pkg ? pkg.default_itinerary : '[]'
-    );
+  const now = nowIso();
 
-  db.prepare(`UPDATE leads SET stage = 'Converted', updated_at = datetime('now') WHERE id = ?`).run(
-    leadId
-  );
-  const created = db
-    .prepare(`SELECT * FROM bookings WHERE id = ?`)
-    .get(Number(info.lastInsertRowid)) as Record<string, unknown>;
+  const created: StoreBooking = {
+    id,
+    booking_ref: bookingRef,
+    lead_id: lead.id,
+    package_id: pkg ? pkg.id : null,
+    package_name: pkg ? pkg.name : `${lead.destination} Custom Package`,
+    destination: lead.destination,
+    customer_name: lead.customer_name,
+    phone: lead.phone,
+    whatsapp: lead.whatsapp || lead.phone,
+    email: lead.email || '',
+    origin_city: lead.origin_city || '',
+    preferred_language: lead.preferred_language || 'Telugu',
+    adults,
+    children: 0,
+    check_in: checkIn,
+    check_out: checkOut,
+    room_count: Math.max(1, Math.ceil(adults / 3)),
+    hotel_id: null,
+    hotel_name:
+      pkg?.destination === 'Manali'
+        ? 'Snow Crest Mountain View Resort'
+        : 'Sea Breeze Calangute Resort',
+    meal_plan: 'MAP (Breakfast & Dinner)',
+    transport_mode:
+      pkg?.destination === 'Manali'
+        ? 'Delhi–Manali–Delhi AC Volvo'
+        : 'Airport/Station Pickup & Drop',
+    transport_details: '',
+    coordinator_id: null,
+    coordinator_name: lead.assigned_to || 'Sai Kiran Reddy',
+    cruise_slot: '',
+    boat_party_slot: '',
+    base_price_per_pax: basePrice,
+    addons: [],
+    addons_total: addonsTotal,
+    discount_code: '',
+    discount_amount: 0,
+    gst_percent: 0,
+    total_amount: totalAmount,
+    token_required: tokenRequired,
+    amount_paid: 0,
+    status: 'Quoted',
+    id_verified: 0,
+    special_requests: lead.notes || '',
+    itinerary: pkg ? pkg.default_itinerary : [],
+    created_at: now,
+    updated_at: now,
+  };
+
+  store.bookings.push(created);
+  lead.stage = 'Converted';
+  lead.updated_at = now;
   logActivity(
     'booking',
-    Number(info.lastInsertRowid),
+    id,
     'Lead Converted',
     `Converted lead ${lead.lead_code} to booking ${bookingRef}`
   );
-  res.status(201).json(formatBookingRow(created));
+  saveStore();
+  res.status(201).json(created);
 });
 
 // Bookings
 app.get('/api/bookings', (req, res) => {
+  const store = getStore();
   const { status, destination, q } = req.query;
-  let rows = (
-    db.prepare(`SELECT * FROM bookings ORDER BY id DESC`).all() as Record<string, unknown>[]
-  ).map(formatBookingRow) as Array<Record<string, any>>;
+  let rows = [...store.bookings].sort((a, b) => b.id - a.id);
 
   if (status && status !== 'All') {
     rows = rows.filter((b) => b.status === status);
@@ -482,24 +459,22 @@ app.get('/api/bookings', (req, res) => {
 });
 
 app.get('/api/bookings/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  const row = db.prepare(`SELECT * FROM bookings WHERE id = ?`).get(id) as
-    | Record<string, unknown>
-    | undefined;
+  const row = store.bookings.find((b) => b.id === id);
   if (!row) return res.status(404).json({ error: 'Booking not found' });
-  const payments = db
-    .prepare(`SELECT * FROM payments WHERE booking_id = ? ORDER BY paid_at DESC`)
-    .all(id);
-  res.json({ ...formatBookingRow(row), payments });
+  const payments = store.payments
+    .filter((p) => p.booking_id === id)
+    .sort((a, b) => b.paid_at.localeCompare(a.paid_at));
+  res.json({ ...row, payments });
 });
 
 app.post('/api/bookings', (req, res) => {
+  const store = getStore();
   const b = req.body;
   const bookingRef = nextBookingRef();
   const pkg = b.package_id
-    ? (db.prepare(`SELECT * FROM packages WHERE id = ?`).get(Number(b.package_id)) as
-        | Record<string, any>
-        | undefined)
+    ? store.packages.find((p) => p.id === Number(b.package_id))
     : undefined;
 
   const addons = Array.isArray(b.addons) ? b.addons : [];
@@ -510,121 +485,110 @@ app.post('/api/bookings', (req, res) => {
     addons,
     discount_amount: Number(b.discount_amount || 0),
     gst_percent: Number(b.gst_percent || 0),
-    token_per_pax: pkg ? Number(pkg.token_per_person) : 2500,
+    token_per_pax: pkg ? pkg.token_per_person : 2500,
   });
 
   const itinerary =
     Array.isArray(b.itinerary) && b.itinerary.length > 0
       ? b.itinerary
       : pkg
-      ? parseJson(pkg.default_itinerary, [])
+      ? pkg.default_itinerary
       : [];
 
   const hotelRow = b.hotel_id
-    ? (db.prepare(`SELECT name FROM vendors WHERE id = ?`).get(Number(b.hotel_id)) as
-        | { name: string }
-        | undefined)
+    ? store.vendors.find((v) => v.id === Number(b.hotel_id))
     : undefined;
   const coordRow = b.coordinator_id
-    ? (db.prepare(`SELECT name FROM coordinators WHERE id = ?`).get(Number(b.coordinator_id)) as
-        | { name: string }
-        | undefined)
+    ? store.coordinators.find((c) => c.id === Number(b.coordinator_id))
     : undefined;
 
-  const info = db
-    .prepare(
-      `INSERT INTO bookings (
-        booking_ref, lead_id, package_id, package_name, destination,
-        customer_name, phone, whatsapp, email, origin_city, preferred_language,
-        adults, children, check_in, check_out, room_count,
-        hotel_id, hotel_name, meal_plan, transport_mode, transport_details,
-        coordinator_id, coordinator_name, cruise_slot, boat_party_slot,
-        base_price_per_pax, addons_json, addons_total, discount_code, discount_amount,
-        gst_percent, total_amount, token_required, amount_paid, status,
-        id_verified, special_requests, itinerary_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      bookingRef,
-      b.lead_id || null,
-      b.package_id || null,
-      b.package_name || pkg?.name || 'Custom Holiday Package',
-      b.destination || pkg?.destination || 'Goa',
-      b.customer_name,
-      b.phone,
-      b.whatsapp || b.phone,
-      b.email || '',
-      b.origin_city || '',
-      b.preferred_language || 'Telugu',
-      Number(b.adults || 2),
-      Number(b.children || 0),
-      b.check_in,
-      b.check_out,
-      Number(b.room_count || 1),
-      b.hotel_id || null,
-      b.hotel_name || hotelRow?.name || '',
-      b.meal_plan || 'MAP (Breakfast & Dinner)',
-      b.transport_mode || 'Airport/Station Pickup & Drop',
-      b.transport_details || '',
-      b.coordinator_id || null,
-      b.coordinator_name || coordRow?.name || '',
-      b.cruise_slot || '',
-      b.boat_party_slot || '',
-      Number(b.base_price_per_pax ?? pkg?.price_per_person ?? 5555),
-      JSON.stringify(addons),
-      addonsTotal,
-      b.discount_code || '',
-      Number(b.discount_amount || 0),
-      Number(b.gst_percent || 0),
-      totalAmount,
-      b.token_required !== undefined ? Number(b.token_required) : tokenRequired,
-      Number(b.amount_paid || 0),
-      b.status || 'Confirmed',
-      b.id_verified ? 1 : 0,
-      b.special_requests || '',
-      JSON.stringify(itinerary)
-    );
+  store.counters.booking += 1;
+  const newId = store.counters.booking;
+  const now = nowIso();
 
-  const newId = Number(info.lastInsertRowid);
+  const created: StoreBooking = {
+    id: newId,
+    booking_ref: bookingRef,
+    lead_id: b.lead_id || null,
+    package_id: b.package_id || null,
+    package_name: b.package_name || pkg?.name || 'Custom Holiday Package',
+    destination: b.destination || pkg?.destination || 'Goa',
+    customer_name: b.customer_name,
+    phone: b.phone,
+    whatsapp: b.whatsapp || b.phone,
+    email: b.email || '',
+    origin_city: b.origin_city || '',
+    preferred_language: b.preferred_language || 'Telugu',
+    adults: Number(b.adults || 2),
+    children: Number(b.children || 0),
+    check_in: b.check_in,
+    check_out: b.check_out,
+    room_count: Number(b.room_count || 1),
+    hotel_id: b.hotel_id || null,
+    hotel_name: b.hotel_name || hotelRow?.name || '',
+    meal_plan: b.meal_plan || 'MAP (Breakfast & Dinner)',
+    transport_mode: b.transport_mode || 'Airport/Station Pickup & Drop',
+    transport_details: b.transport_details || '',
+    coordinator_id: b.coordinator_id || null,
+    coordinator_name: b.coordinator_name || coordRow?.name || '',
+    cruise_slot: b.cruise_slot || '',
+    boat_party_slot: b.boat_party_slot || '',
+    base_price_per_pax: Number(b.base_price_per_pax ?? pkg?.price_per_person ?? 5555),
+    addons,
+    addons_total: addonsTotal,
+    discount_code: b.discount_code || '',
+    discount_amount: Number(b.discount_amount || 0),
+    gst_percent: Number(b.gst_percent || 0),
+    total_amount: totalAmount,
+    token_required: b.token_required !== undefined ? Number(b.token_required) : tokenRequired,
+    amount_paid: Number(b.amount_paid || 0),
+    status: b.status || 'Confirmed',
+    id_verified: b.id_verified ? 1 : 0,
+    special_requests: b.special_requests || '',
+    itinerary,
+    created_at: now,
+    updated_at: now,
+  };
+
+  store.bookings.push(created);
+
   if (Number(b.amount_paid || 0) > 0) {
-    const rcp = nextReceiptNo();
-    db.prepare(
-      `INSERT INTO payments (receipt_no, booking_id, booking_ref, customer_name, amount, payment_type, method, transaction_ref, status, notes)
-       VALUES (?, ?, ?, ?, ?, 'Token Advance', ?, ?, 'Paid', 'Initial booking payment')`
-    ).run(
-      rcp,
-      newId,
-      bookingRef,
-      b.customer_name,
-      Number(b.amount_paid),
-      b.initial_payment_method || 'UPI',
-      b.initial_transaction_ref || ''
-    );
+    store.counters.payment += 1;
+    store.payments.push({
+      id: store.counters.payment,
+      receipt_no: nextReceiptNo(),
+      booking_id: newId,
+      booking_ref: bookingRef,
+      customer_name: b.customer_name,
+      amount: Number(b.amount_paid),
+      payment_type: 'Token Advance',
+      method: b.initial_payment_method || 'UPI',
+      transaction_ref: b.initial_transaction_ref || '',
+      status: 'Paid',
+      paid_at: now,
+      notes: 'Initial booking payment',
+    });
   }
 
   logActivity(
     'booking',
     newId,
     'Booking Created',
-    `${bookingRef} created for ${b.customer_name} (${b.adults}A/${b.children || 0}C)`
+    `${bookingRef} created for ${b.customer_name} (${created.adults}A/${created.children}C)`
   );
-
-  const created = db.prepare(`SELECT * FROM bookings WHERE id = ?`).get(newId) as Record<
-    string,
-    unknown
-  >;
-  res.status(201).json(formatBookingRow(created));
+  saveStore();
+  res.status(201).json(created);
 });
 
 app.put('/api/bookings/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  const existing = db.prepare(`SELECT * FROM bookings WHERE id = ?`).get(id) as
-    | Record<string, any>
-    | undefined;
-  if (!existing) return res.status(404).json({ error: 'Booking not found' });
-
+  const idx = store.bookings.findIndex((x) => x.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Booking not found' });
+  const existing = store.bookings[idx];
   const b = req.body;
-  const addons = Array.isArray(b.addons) ? b.addons : parseJson(existing.addons_json, []);
+
+  const addons = Array.isArray(b.addons) ? b.addons : existing.addons;
   const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
     adults: Number(b.adults ?? existing.adults),
     children: Number(b.children ?? existing.children),
@@ -635,277 +599,264 @@ app.put('/api/bookings/:id', (req, res) => {
   });
 
   const hotelRow = b.hotel_id
-    ? (db.prepare(`SELECT name FROM vendors WHERE id = ?`).get(Number(b.hotel_id)) as
-        | { name: string }
-        | undefined)
+    ? store.vendors.find((v) => v.id === Number(b.hotel_id))
     : undefined;
   const coordRow = b.coordinator_id
-    ? (db.prepare(`SELECT name FROM coordinators WHERE id = ?`).get(Number(b.coordinator_id)) as
-        | { name: string }
-        | undefined)
+    ? store.coordinators.find((c) => c.id === Number(b.coordinator_id))
     : undefined;
 
-  db.prepare(
-    `UPDATE bookings SET
-      package_id = ?, package_name = ?, destination = ?,
-      customer_name = ?, phone = ?, whatsapp = ?, email = ?, origin_city = ?, preferred_language = ?,
-      adults = ?, children = ?, check_in = ?, check_out = ?, room_count = ?,
-      hotel_id = ?, hotel_name = ?, meal_plan = ?, transport_mode = ?, transport_details = ?,
-      coordinator_id = ?, coordinator_name = ?, cruise_slot = ?, boat_party_slot = ?,
-      base_price_per_pax = ?, addons_json = ?, addons_total = ?, discount_code = ?, discount_amount = ?,
-      gst_percent = ?, total_amount = ?, token_required = ?, status = ?,
-      id_verified = ?, special_requests = ?, itinerary_json = ?, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(
-    b.package_id ?? existing.package_id,
-    b.package_name ?? existing.package_name,
-    b.destination ?? existing.destination,
-    b.customer_name ?? existing.customer_name,
-    b.phone ?? existing.phone,
-    b.whatsapp ?? existing.whatsapp,
-    b.email ?? existing.email,
-    b.origin_city ?? existing.origin_city,
-    b.preferred_language ?? existing.preferred_language,
-    Number(b.adults ?? existing.adults),
-    Number(b.children ?? existing.children),
-    b.check_in ?? existing.check_in,
-    b.check_out ?? existing.check_out,
-    Number(b.room_count ?? existing.room_count),
-    b.hotel_id !== undefined ? b.hotel_id : existing.hotel_id,
-    b.hotel_name ?? hotelRow?.name ?? existing.hotel_name,
-    b.meal_plan ?? existing.meal_plan,
-    b.transport_mode ?? existing.transport_mode,
-    b.transport_details ?? existing.transport_details,
-    b.coordinator_id !== undefined ? b.coordinator_id : existing.coordinator_id,
-    b.coordinator_name ?? coordRow?.name ?? existing.coordinator_name,
-    b.cruise_slot ?? existing.cruise_slot,
-    b.boat_party_slot ?? existing.boat_party_slot,
-    Number(b.base_price_per_pax ?? existing.base_price_per_pax),
-    JSON.stringify(addons),
-    addonsTotal,
-    b.discount_code ?? existing.discount_code,
-    Number(b.discount_amount ?? existing.discount_amount),
-    Number(b.gst_percent ?? existing.gst_percent),
-    totalAmount,
-    b.token_required !== undefined ? Number(b.token_required) : tokenRequired,
-    b.status ?? existing.status,
-    b.id_verified !== undefined ? (b.id_verified ? 1 : 0) : existing.id_verified,
-    b.special_requests ?? existing.special_requests,
-    JSON.stringify(b.itinerary ?? parseJson(existing.itinerary_json, [])),
-    id
-  );
+  store.bookings[idx] = {
+    ...existing,
+    package_id: b.package_id !== undefined ? b.package_id : existing.package_id,
+    package_name: b.package_name ?? existing.package_name,
+    destination: b.destination ?? existing.destination,
+    customer_name: b.customer_name ?? existing.customer_name,
+    phone: b.phone ?? existing.phone,
+    whatsapp: b.whatsapp ?? existing.whatsapp,
+    email: b.email ?? existing.email,
+    origin_city: b.origin_city ?? existing.origin_city,
+    preferred_language: b.preferred_language ?? existing.preferred_language,
+    adults: Number(b.adults ?? existing.adults),
+    children: Number(b.children ?? existing.children),
+    check_in: b.check_in ?? existing.check_in,
+    check_out: b.check_out ?? existing.check_out,
+    room_count: Number(b.room_count ?? existing.room_count),
+    hotel_id: b.hotel_id !== undefined ? b.hotel_id : existing.hotel_id,
+    hotel_name: b.hotel_name ?? hotelRow?.name ?? existing.hotel_name,
+    meal_plan: b.meal_plan ?? existing.meal_plan,
+    transport_mode: b.transport_mode ?? existing.transport_mode,
+    transport_details: b.transport_details ?? existing.transport_details,
+    coordinator_id: b.coordinator_id !== undefined ? b.coordinator_id : existing.coordinator_id,
+    coordinator_name: b.coordinator_name ?? coordRow?.name ?? existing.coordinator_name,
+    cruise_slot: b.cruise_slot ?? existing.cruise_slot,
+    boat_party_slot: b.boat_party_slot ?? existing.boat_party_slot,
+    base_price_per_pax: Number(b.base_price_per_pax ?? existing.base_price_per_pax),
+    addons,
+    addons_total: addonsTotal,
+    discount_code: b.discount_code ?? existing.discount_code,
+    discount_amount: Number(b.discount_amount ?? existing.discount_amount),
+    gst_percent: Number(b.gst_percent ?? existing.gst_percent),
+    total_amount: totalAmount,
+    token_required: b.token_required !== undefined ? Number(b.token_required) : tokenRequired,
+    status: b.status ?? existing.status,
+    id_verified: b.id_verified !== undefined ? (b.id_verified ? 1 : 0) : existing.id_verified,
+    special_requests: b.special_requests ?? existing.special_requests,
+    itinerary: b.itinerary ?? existing.itinerary,
+    updated_at: nowIso(),
+  };
 
-  logActivity('booking', id, 'Booking Updated', `Updated ${existing.booking_ref} (${b.status ?? existing.status})`);
-  const updated = db.prepare(`SELECT * FROM bookings WHERE id = ?`).get(id) as Record<
-    string,
-    unknown
-  >;
-  res.json(formatBookingRow(updated));
+  logActivity(
+    'booking',
+    id,
+    'Booking Updated',
+    `Updated ${existing.booking_ref} (${store.bookings[idx].status})`
+  );
+  saveStore();
+  res.json(store.bookings[idx]);
 });
 
 app.patch('/api/bookings/:id/status', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  const { status } = req.body;
-  const existing = db.prepare(`SELECT booking_ref FROM bookings WHERE id = ?`).get(id) as
-    | { booking_ref: string }
-    | undefined;
-  if (!existing) return res.status(404).json({ error: 'Booking not found' });
+  const booking = store.bookings.find((b) => b.id === id);
+  if (!booking) return res.status(404).json({ error: 'Booking not found' });
 
-  db.prepare(`UPDATE bookings SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    status,
-    id
-  );
-  logActivity('booking', id, 'Status Changed', `${existing.booking_ref} marked as ${status}`);
-  const updated = db.prepare(`SELECT * FROM bookings WHERE id = ?`).get(id) as Record<
-    string,
-    unknown
-  >;
-  res.json(formatBookingRow(updated));
+  booking.status = req.body.status;
+  booking.updated_at = nowIso();
+  logActivity('booking', id, 'Status Changed', `${booking.booking_ref} marked as ${req.body.status}`);
+  saveStore();
+  res.json(booking);
 });
 
 app.delete('/api/bookings/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  db.prepare(`DELETE FROM bookings WHERE id = ?`).run(id);
+  store.bookings = store.bookings.filter((b) => b.id !== id);
+  store.payments = store.payments.filter((p) => p.booking_id !== id);
+  saveStore();
   res.json({ ok: true });
 });
 
 // Payments
 app.get('/api/payments', (_req, res) => {
-  const rows = db.prepare(`SELECT * FROM payments ORDER BY paid_at DESC, id DESC`).all();
-  res.json(rows);
+  const store = getStore();
+  res.json(
+    [...store.payments].sort((a, b) => b.paid_at.localeCompare(a.paid_at) || b.id - a.id)
+  );
 });
 
 app.post('/api/payments', (req, res) => {
+  const store = getStore();
   const p = req.body;
-  const booking = db.prepare(`SELECT * FROM bookings WHERE id = ?`).get(Number(p.booking_id)) as
-    | Record<string, any>
-    | undefined;
+  const booking = store.bookings.find((b) => b.id === Number(p.booking_id));
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
 
   const amount = Number(p.amount || 0);
   if (amount <= 0) return res.status(400).json({ error: 'Amount must be greater than zero' });
 
+  store.counters.payment += 1;
+  const id = store.counters.payment;
   const receiptNo = nextReceiptNo();
   const isRefund = p.payment_type === 'Refund';
-  const status = isRefund ? 'Refunded' : 'Paid';
 
-  const info = db
-    .prepare(
-      `INSERT INTO payments (
-        receipt_no, booking_id, booking_ref, customer_name, amount,
-        payment_type, method, transaction_ref, status, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      receiptNo,
-      booking.id,
-      booking.booking_ref,
-      booking.customer_name,
-      amount,
-      p.payment_type || 'Balance Payment',
-      p.method || 'UPI',
-      p.transaction_ref || '',
-      status,
-      p.notes || ''
+  const payment = {
+    id,
+    receipt_no: receiptNo,
+    booking_id: booking.id,
+    booking_ref: booking.booking_ref,
+    customer_name: booking.customer_name,
+    amount,
+    payment_type: p.payment_type || 'Balance Payment',
+    method: p.method || 'UPI',
+    transaction_ref: p.transaction_ref || '',
+    status: (isRefund ? 'Refunded' : 'Paid') as 'Paid' | 'Refunded',
+    paid_at: nowIso(),
+    notes: p.notes || '',
+  };
+
+  store.payments.push(payment);
+
+  const netPaid = store.payments
+    .filter((item) => item.booking_id === booking.id)
+    .reduce(
+      (sum, item) =>
+        item.status === 'Paid'
+          ? sum + item.amount
+          : item.status === 'Refunded'
+          ? sum - item.amount
+          : sum,
+      0
     );
 
-  // Recalculate amount_paid on booking
-  const agg = db
-    .prepare(
-      `SELECT
-        COALESCE(SUM(CASE WHEN status = 'Paid' THEN amount ELSE 0 END), 0) -
-        COALESCE(SUM(CASE WHEN status = 'Refunded' THEN amount ELSE 0 END), 0) AS net_paid
-       FROM payments WHERE booking_id = ?`
-    )
-    .get(booking.id) as { net_paid: number };
-
-  const newPaid = Math.max(0, Number(agg.net_paid || 0));
-  let newStatus = booking.status;
-  if (!isRefund && ['Inquiry', 'Quoted'].includes(booking.status) && newPaid > 0) {
-    newStatus = newPaid >= booking.total_amount ? 'Confirmed' : 'Token Paid';
+  booking.amount_paid = Math.max(0, netPaid);
+  if (!isRefund && ['Inquiry', 'Quoted'].includes(booking.status) && booking.amount_paid > 0) {
+    booking.status = booking.amount_paid >= booking.total_amount ? 'Confirmed' : 'Token Paid';
   }
-
-  db.prepare(
-    `UPDATE bookings SET amount_paid = ?, status = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(newPaid, newStatus, booking.id);
+  booking.updated_at = nowIso();
 
   logActivity(
     'payment',
-    Number(info.lastInsertRowid),
+    id,
     isRefund ? 'Refund Issued' : 'Payment Recorded',
-    `${receiptNo}: ₹${amount.toLocaleString('en-IN')} (${p.method}) for ${booking.booking_ref}`
+    `${receiptNo}: ₹${amount.toLocaleString('en-IN')} (${payment.method}) for ${booking.booking_ref}`
   );
-
-  const created = db
-    .prepare(`SELECT * FROM payments WHERE id = ?`)
-    .get(Number(info.lastInsertRowid));
-  res.status(201).json(created);
+  saveStore();
+  res.status(201).json(payment);
 });
 
 // Vendors
 app.get('/api/vendors', (_req, res) => {
-  res.json(db.prepare(`SELECT * FROM vendors ORDER BY type ASC, name ASC`).all());
+  const store = getStore();
+  res.json(
+    [...store.vendors].sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name))
+  );
 });
 
 app.post('/api/vendors', (req, res) => {
+  const store = getStore();
   const v = req.body;
-  const info = db
-    .prepare(
-      `INSERT INTO vendors (name, type, location, contact_person, phone, rate_note, status, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      v.name,
-      v.type,
-      v.location,
-      v.contact_person || '',
-      v.phone || '',
-      v.rate_note || '',
-      v.status || 'Active',
-      v.notes || ''
-    );
-  res
-    .status(201)
-    .json(db.prepare(`SELECT * FROM vendors WHERE id = ?`).get(Number(info.lastInsertRowid)));
+  store.counters.vendor += 1;
+  const created = {
+    id: store.counters.vendor,
+    name: v.name,
+    type: v.type,
+    location: v.location,
+    contact_person: v.contact_person || '',
+    phone: v.phone || '',
+    rate_note: v.rate_note || '',
+    status: v.status || 'Active',
+    notes: v.notes || '',
+  };
+  store.vendors.push(created);
+  saveStore();
+  res.status(201).json(created);
 });
 
 app.put('/api/vendors/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  const v = req.body;
-  db.prepare(
-    `UPDATE vendors SET name = ?, type = ?, location = ?, contact_person = ?, phone = ?, rate_note = ?, status = ?, notes = ? WHERE id = ?`
-  ).run(v.name, v.type, v.location, v.contact_person, v.phone, v.rate_note, v.status, v.notes, id);
-  res.json(db.prepare(`SELECT * FROM vendors WHERE id = ?`).get(id));
+  const idx = store.vendors.findIndex((v) => v.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Vendor not found' });
+  store.vendors[idx] = { ...store.vendors[idx], ...req.body, id };
+  saveStore();
+  res.json(store.vendors[idx]);
 });
 
 app.delete('/api/vendors/:id', (req, res) => {
-  db.prepare(`DELETE FROM vendors WHERE id = ?`).run(Number(req.params.id));
+  const store = getStore();
+  const id = Number(req.params.id);
+  store.vendors = store.vendors.filter((v) => v.id !== id);
+  saveStore();
   res.json({ ok: true });
 });
 
 // Coordinators
 app.get('/api/coordinators', (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT c.*,
-        (SELECT COUNT(*) FROM bookings b WHERE b.coordinator_id = c.id AND b.status IN ('Confirmed', 'In Progress', 'Token Paid')) as active_tours_count
-       FROM coordinators c ORDER BY c.id ASC`
-    )
-    .all();
+  const store = getStore();
+  const activeStatuses = new Set(['Confirmed', 'In Progress', 'Token Paid']);
+  const rows = store.coordinators.map((c) => ({
+    ...c,
+    active_tours_count: store.bookings.filter(
+      (b) => b.coordinator_id === c.id && activeStatuses.has(b.status)
+    ).length,
+  }));
   res.json(rows);
 });
 
 app.post('/api/coordinators', (req, res) => {
+  const store = getStore();
   const c = req.body;
-  const info = db
-    .prepare(
-      `INSERT INTO coordinators (name, phone, whatsapp, languages, base_location, status)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(c.name, c.phone, c.whatsapp || c.phone, c.languages, c.base_location, c.status || 'Available');
-  res
-    .status(201)
-    .json(db.prepare(`SELECT * FROM coordinators WHERE id = ?`).get(Number(info.lastInsertRowid)));
+  store.counters.coordinator += 1;
+  const created = {
+    id: store.counters.coordinator,
+    name: c.name,
+    phone: c.phone,
+    whatsapp: c.whatsapp || c.phone,
+    languages: c.languages,
+    base_location: c.base_location,
+    status: c.status || 'Available',
+  };
+  store.coordinators.push(created);
+  saveStore();
+  res.status(201).json(created);
 });
 
 app.put('/api/coordinators/:id', (req, res) => {
+  const store = getStore();
   const id = Number(req.params.id);
-  const c = req.body;
-  db.prepare(
-    `UPDATE coordinators SET name = ?, phone = ?, whatsapp = ?, languages = ?, base_location = ?, status = ? WHERE id = ?`
-  ).run(c.name, c.phone, c.whatsapp || c.phone, c.languages, c.base_location, c.status, id);
-  res.json(db.prepare(`SELECT * FROM coordinators WHERE id = ?`).get(id));
+  const idx = store.coordinators.findIndex((c) => c.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Coordinator not found' });
+  store.coordinators[idx] = { ...store.coordinators[idx], ...req.body, id };
+  saveStore();
+  res.json(store.coordinators[idx]);
 });
 
 // Public Customer Portal Endpoints
 app.get('/api/public/packages', (_req, res) => {
-  const rows = db
-    .prepare(`SELECT * FROM packages WHERE is_active = 1 ORDER BY id ASC`)
-    .all() as Record<string, unknown>[];
-  res.json(rows.map(formatPackageRow));
+  const store = getStore();
+  res.json(store.packages.filter((p) => p.is_active === 1).sort((a, b) => a.id - b.id));
 });
 
 app.post('/api/public/book', (req, res) => {
+  const store = getStore();
   const b = req.body;
   if (!b.customer_name || !b.phone || !b.check_in) {
     return res.status(400).json({ error: 'Name, phone number, and check-in date are required' });
   }
   const pkg = b.package_id
-    ? (db.prepare(`SELECT * FROM packages WHERE id = ?`).get(Number(b.package_id)) as
-        | Record<string, any>
-        | undefined)
+    ? store.packages.find((p) => p.id === Number(b.package_id))
     : undefined;
 
-  const nights = pkg ? Number(pkg.duration_nights) : 3;
-  const checkOutDate = new Date(b.check_in);
+  const nights = pkg ? pkg.duration_nights : 3;
+  const checkOutDate = new Date(`${b.check_in}T00:00:00`);
   checkOutDate.setDate(checkOutDate.getDate() + nights);
   const checkOut = b.check_out || checkOutDate.toISOString().slice(0, 10);
 
   const adults = Number(b.adults || 2);
   const children = Number(b.children || 0);
-  const basePrice = pkg ? Number(pkg.price_per_person) : 5555;
-  const tokenPerPax = pkg ? Number(pkg.token_per_person) : 2500;
-  const discountAmount = b.discount_code?.toUpperCase() === 'VH1500' ? 1500 : 0;
+  const basePrice = pkg ? pkg.price_per_person : 5555;
+  const tokenPerPax = pkg ? pkg.token_per_person : 2500;
+  const discountAmount = b.discount_code?.trim().toUpperCase() === 'VH1500' ? 1500 : 0;
 
   const { addonsTotal, totalAmount, tokenRequired } = computeBookingFinancials({
     adults,
@@ -917,108 +868,121 @@ app.post('/api/public/book', (req, res) => {
     token_per_pax: tokenPerPax,
   });
 
+  const now = nowIso();
+  store.counters.lead += 1;
+  const leadId = store.counters.lead;
   const leadCode = nextLeadCode();
-  const leadInfo = db
-    .prepare(
-      `INSERT INTO leads (
-        lead_code, customer_name, phone, whatsapp, email, origin_city,
-        preferred_language, source, package_id, destination, travel_date,
-        pax_count, budget_per_person, stage, notes, assigned_to
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, 'Converted', ?, 'Mirza Saghir Ali')`
-    )
-    .run(
-      leadCode,
-      b.customer_name,
-      b.phone,
-      b.whatsapp || b.phone,
-      b.email || '',
-      b.origin_city || '',
-      b.preferred_language || 'Telugu',
-      pkg ? pkg.id : null,
-      pkg ? pkg.destination : b.destination || 'Goa',
-      b.check_in,
-      adults + children,
-      basePrice,
-      b.special_requests || 'Submitted via Online Booking Portal'
-    );
+  store.leads.push({
+    id: leadId,
+    lead_code: leadCode,
+    customer_name: b.customer_name,
+    phone: b.phone,
+    whatsapp: b.whatsapp || b.phone,
+    email: b.email || '',
+    origin_city: b.origin_city || '',
+    preferred_language: b.preferred_language || 'Telugu',
+    source: 'Website',
+    package_id: pkg ? pkg.id : null,
+    destination: pkg ? pkg.destination : b.destination || 'Goa',
+    travel_date: b.check_in,
+    pax_count: adults + children,
+    budget_per_person: basePrice,
+    stage: 'Converted',
+    notes: b.special_requests || 'Submitted via Online Booking Portal',
+    assigned_to: 'Mirza Saghir Ali',
+    created_at: now,
+    updated_at: now,
+  });
 
+  store.counters.booking += 1;
+  const bookingId = store.counters.booking;
   const bookingRef = nextBookingRef();
-  const info = db
-    .prepare(
-      `INSERT INTO bookings (
-        booking_ref, lead_id, package_id, package_name, destination,
-        customer_name, phone, whatsapp, email, origin_city, preferred_language,
-        adults, children, check_in, check_out, room_count,
-        hotel_name, meal_plan, transport_mode, coordinator_name,
-        base_price_per_pax, addons_json, addons_total, discount_code, discount_amount,
-        gst_percent, total_amount, token_required, amount_paid, status,
-        special_requests, itinerary_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, 0, 'Inquiry', ?, ?)`
-    )
-    .run(
-      bookingRef,
-      Number(leadInfo.lastInsertRowid),
-      pkg ? pkg.id : null,
-      pkg ? pkg.name : 'Custom Holiday Inquiry',
-      pkg ? pkg.destination : b.destination || 'Goa',
-      b.customer_name,
-      b.phone,
-      b.whatsapp || b.phone,
-      b.email || '',
-      b.origin_city || '',
-      b.preferred_language || 'Telugu',
-      adults,
-      children,
-      b.check_in,
-      checkOut,
-      Math.max(1, Math.ceil(adults / 2)),
-      pkg?.destination === 'Manali' ? 'Snow Crest Mountain View Resort' : 'Sea Breeze Calangute Resort',
-      'MAP (Breakfast & Dinner)',
-      b.transport_mode || 'Airport/Station Pickup & Drop',
-      'To Be Assigned',
-      basePrice,
-      addonsTotal,
-      discountAmount ? 'VH1500' : '',
-      discountAmount,
-      totalAmount,
-      tokenRequired,
-      b.special_requests || '',
-      pkg ? pkg.default_itinerary : '[]'
-    );
 
+  const created: StoreBooking = {
+    id: bookingId,
+    booking_ref: bookingRef,
+    lead_id: leadId,
+    package_id: pkg ? pkg.id : null,
+    package_name: pkg ? pkg.name : 'Custom Holiday Inquiry',
+    destination: pkg ? pkg.destination : b.destination || 'Goa',
+    customer_name: b.customer_name,
+    phone: b.phone,
+    whatsapp: b.whatsapp || b.phone,
+    email: b.email || '',
+    origin_city: b.origin_city || '',
+    preferred_language: b.preferred_language || 'Telugu',
+    adults,
+    children,
+    check_in: b.check_in,
+    check_out: checkOut,
+    room_count: Math.max(1, Math.ceil(adults / 2)),
+    hotel_id: null,
+    hotel_name:
+      pkg?.destination === 'Manali'
+        ? 'Snow Crest Mountain View Resort'
+        : 'Sea Breeze Calangute Resort',
+    meal_plan: 'MAP (Breakfast & Dinner)',
+    transport_mode: b.transport_mode || 'Airport/Station Pickup & Drop',
+    transport_details: '',
+    coordinator_id: null,
+    coordinator_name: 'To Be Assigned',
+    cruise_slot: '',
+    boat_party_slot: '',
+    base_price_per_pax: basePrice,
+    addons: [],
+    addons_total: addonsTotal,
+    discount_code: discountAmount ? 'VH1500' : '',
+    discount_amount: discountAmount,
+    gst_percent: 0,
+    total_amount: totalAmount,
+    token_required: tokenRequired,
+    amount_paid: 0,
+    status: 'Inquiry',
+    id_verified: 0,
+    special_requests: b.special_requests || '',
+    itinerary: pkg ? pkg.default_itinerary : [],
+    created_at: now,
+    updated_at: now,
+  };
+
+  store.bookings.push(created);
   logActivity(
     'booking',
-    Number(info.lastInsertRowid),
+    bookingId,
     'Online Booking Request',
     `${bookingRef} submitted by ${b.customer_name} via Customer Portal`,
     'Customer Portal'
   );
-
-  const created = db
-    .prepare(`SELECT * FROM bookings WHERE id = ?`)
-    .get(Number(info.lastInsertRowid)) as Record<string, unknown>;
-  res.status(201).json(formatBookingRow(created));
+  saveStore();
+  res.status(201).json(created);
 });
 
 app.get('/api/public/track', (req, res) => {
+  const store = getStore();
   const ref = String(req.query.ref || '').trim().toUpperCase();
   const phone = normalizePhoneDigits(String(req.query.phone || ''));
   if (!ref || !phone) {
     return res.status(400).json({ error: 'Booking Reference and Phone Number are required' });
   }
-  const row = db
-    .prepare(`SELECT * FROM bookings WHERE UPPER(booking_ref) = ?`)
-    .get(ref) as Record<string, any> | undefined;
+  const row = store.bookings.find((b) => b.booking_ref.toUpperCase() === ref);
 
   if (!row || normalizePhoneDigits(row.phone) !== phone) {
     return res.status(404).json({ error: 'No booking matched that Reference ID and Phone Number' });
   }
 
-  const payments = db
-    .prepare(`SELECT receipt_no, amount, payment_type, method, status, paid_at FROM payments WHERE booking_id = ? ORDER BY paid_at DESC`)
-    .all(row.id);
+  const payments = store.payments
+    .filter((p) => p.booking_id === row.id)
+    .sort((a, b) => b.paid_at.localeCompare(a.paid_at))
+    .map(({ receipt_no, amount, payment_type, method, status, paid_at }) => ({
+      receipt_no,
+      amount,
+      payment_type,
+      method,
+      status,
+      paid_at,
+    }));
 
-  res.json({ ...formatBookingRow(row), payments });
+  res.json({ ...row, payments });
 });
 
 // Explicit 404 for unknown API routes
