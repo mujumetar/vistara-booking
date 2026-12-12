@@ -4,7 +4,7 @@ import {
   CalendarCheck2,
   IndianRupee,
   Mail,
-  Users,
+  Settings,
   LogOut,
   Plus,
   Menu,
@@ -30,11 +30,11 @@ import { DashboardView } from './components/DashboardView';
 import { BookingsView } from './components/BookingsView';
 import { PaymentsView } from './components/PaymentsView';
 import { EmailsAndRemindersView } from './components/EmailsAndRemindersView';
-import { TeamManagementView } from './components/TeamManagementView';
+import { AdminSettingsView } from './components/AdminSettingsView';
 import { BookingFormModal } from './components/BookingFormModal';
 import { PaymentModal } from './components/PaymentModal';
 
-type TabKey = 'dashboard' | 'bookings' | 'payments' | 'emails' | 'team';
+type TabKey = 'dashboard' | 'bookings' | 'payments' | 'emails' | 'settings';
 
 type AppRoute = { kind: 'tab'; tab: TabKey } | { kind: 'not_found'; path: string };
 
@@ -51,8 +51,9 @@ function resolveRoute(pathname: string): AppRoute {
     case '/emails':
     case '/reminders':
       return { kind: 'tab', tab: 'emails' };
+    case '/settings':
     case '/team':
-      return { kind: 'tab', tab: 'team' };
+      return { kind: 'tab', tab: 'settings' };
     default:
       return { kind: 'not_found', path: pathname };
   }
@@ -211,17 +212,17 @@ export function App() {
   }
   if (user.role === 'admin') {
     navItems.push({
-      key: 'team',
-      label: 'Staff Accounts',
-      shortLabel: 'Team',
-      icon: Users,
+      key: 'settings',
+      label: 'Admin Settings',
+      shortLabel: 'Admin',
+      icon: Settings,
     });
   }
 
   const activeTab =
-    !isPrivileged && (route.tab === 'emails' || route.tab === 'team')
+    !isPrivileged && (route.tab === 'emails' || route.tab === 'settings')
       ? 'dashboard'
-      : user.role !== 'admin' && route.tab === 'team'
+      : user.role !== 'admin' && route.tab === 'settings'
       ? 'dashboard'
       : route.tab;
 
@@ -320,6 +321,16 @@ export function App() {
               >
                 <BellRing className="h-3.5 w-3.5" />
                 <span>{unreadReminders}</span>
+              </button>
+            )}
+            {user.role === 'admin' && (
+              <button
+                onClick={() => setActiveTab('settings')}
+                title="Admin Full Controls & Settings"
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 p-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:px-3 sm:py-1.5"
+              >
+                <Settings className="h-3.5 w-3.5 text-teal-700" />
+                <span className="hidden sm:inline">Settings</span>
               </button>
             )}
             <button
@@ -448,7 +459,13 @@ export function App() {
             />
           )}
           {activeTab === 'emails' && isPrivileged && <EmailsAndRemindersView />}
-          {activeTab === 'team' && user.role === 'admin' && <TeamManagementView />}
+          {activeTab === 'settings' && user.role === 'admin' && (
+            <AdminSettingsView
+              currentUser={user}
+              leaderboard={dashboard?.salespersonLeaderboard}
+              onGlobalRefresh={loadAll}
+            />
+          )}
         </main>
 
         {/* Mobile Bottom Tab Bar */}

@@ -8,6 +8,9 @@ export async function runTravelReminderSweep(): Promise<{
 }> {
   const store = getStore();
   const tomorrow = istTodayDate(1);
+  if (store.settings.auto_travel_reminders === false) {
+    return { checked_for_date: tomorrow, triggered: [] };
+  }
   const triggered: TravelReminderNotification[] = [];
 
   for (const b of store.bookings) {

@@ -167,6 +167,25 @@ export interface SalespersonPerformance {
   monthly: Array<{ month: string; count: number; revenue: number; points: number }>;
 }
 
+export interface SystemSettings {
+  company_name: string;
+  website_url: string;
+  support_phone: string;
+  service_manager_email: string;
+  admin_cc_email: string;
+  auto_send_customer_email: boolean;
+  auto_send_manager_email: boolean;
+  auto_travel_reminders: boolean;
+  lock_salesperson_bookings: boolean;
+  points_per_1000_inr: number;
+  min_points_per_booking: number;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_user: string;
+  smtp_from: string;
+  smtp_pass_configured?: boolean;
+}
+
 export interface DashboardResponse {
   role: UserRole;
   summary: {

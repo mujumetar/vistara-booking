@@ -10,7 +10,7 @@ import type {
   SalespersonPerformance,
   UserRole,
 } from '../src/types.js';
-import { dispatchNewBookingEmails } from './email.js';
+import { dispatchNewBookingEmails, dispatchTestEmail } from './email.js';
 import { runTravelReminderSweep } from './reminders.js';
 import { getStore, hashPassword, nowTimestamp, saveStore, StoredUser } from './store.js';
 
@@ -433,8 +433,10 @@ app.post('/api/bookings', requireAuth, async (req: AuthedRequest, res) => {
     ? Number(b.per_person_travel_charges || (passengers ? Math.round(travelCharges / passengers) : 0))
     : 0;
   const serviceCharge = isPrivileged ? Math.max(0, Number(b.service_charge || 0)) : 0;
-  // Auto-calculate points if not supplied by Service Manager/Admin
-  const autoPoints = Math.max(10, Math.round(totalAmount / 500));
+  // Auto-calculate points from Admin settings if not supplied by Service Manager/Admin
+  const ratePer1k = Number(store.settings.points_per_1000_inr ?? 2);
+  const minPts = Number(store.settings.min_points_per_booking ?? 10);
+  const autoPoints = Math.max(minPts, Math.round((totalAmount / 1000) * ratePer1k));
   const points = isPrivileged && b.points !== undefined ? Number(b.points) : autoPoints;
 
   let salespersonId = user.id;
@@ -465,7 +467,7 @@ app.post('/api/bookings', requireAuth, async (req: AuthedRequest, res) => {
     id,
     booking_ref: bookingRef,
     status: initialStatus,
-    is_locked: true, // Permanently locked for salespeople after submission
+    is_locked: store.settings.lock_salesperson_bookings !== false,
     salesperson_id: salespersonId,
     salesperson_name: salespersonName,
 
@@ -821,17 +823,40 @@ app.patch(
 );
 
 // Email Outbox & Settings (Service Manager & Admin)
+function safeSettings() {
+  const store = getStore();
+  const { smtp_pass, ...rest } = store.settings;
+  return {
+    ...rest,
+    smtp_pass_configured: Boolean(smtp_pass || process.env.SMTP_PASS),
+  };
+}
+
 app.get(
   '/api/emails',
   requireAuth,
   requireRoles('service_manager', 'admin'),
   (_req, res) => {
     const store = getStore();
+    const s = store.settings;
     res.json({
-      settings: store.settings,
-      smtp_configured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
+      settings: safeSettings(),
+      smtp_configured: Boolean(
+        (s.smtp_host || process.env.SMTP_HOST) &&
+          (s.smtp_user || process.env.SMTP_USER) &&
+          (s.smtp_pass || process.env.SMTP_PASS)
+      ),
       logs: [...store.email_logs].sort((a, b) => b.id - a.id),
     });
+  }
+);
+
+app.get(
+  '/api/settings',
+  requireAuth,
+  requireRoles('admin', 'service_manager'),
+  (_req, res) => {
+    res.json(safeSettings());
   }
 );
 
@@ -839,15 +864,190 @@ app.patch(
   '/api/settings',
   requireAuth,
   requireRoles('admin', 'service_manager'),
-  (req, res) => {
+  (req: AuthedRequest, res) => {
     const store = getStore();
-    if (req.body.service_manager_email) {
-      store.settings.service_manager_email = String(req.body.service_manager_email).trim();
+    const isAdmin = req.user!.role === 'admin';
+    const b = req.body;
+
+    if (b.service_manager_email !== undefined) {
+      store.settings.service_manager_email = String(b.service_manager_email).trim();
     }
+
+    if (isAdmin) {
+      if (b.company_name !== undefined) store.settings.company_name = String(b.company_name).trim();
+      if (b.website_url !== undefined) store.settings.website_url = String(b.website_url).trim();
+      if (b.support_phone !== undefined) store.settings.support_phone = String(b.support_phone).trim();
+      if (b.admin_cc_email !== undefined) store.settings.admin_cc_email = String(b.admin_cc_email).trim();
+      if (b.auto_send_customer_email !== undefined)
+        store.settings.auto_send_customer_email = Boolean(b.auto_send_customer_email);
+      if (b.auto_send_manager_email !== undefined)
+        store.settings.auto_send_manager_email = Boolean(b.auto_send_manager_email);
+      if (b.auto_travel_reminders !== undefined)
+        store.settings.auto_travel_reminders = Boolean(b.auto_travel_reminders);
+      if (b.lock_salesperson_bookings !== undefined)
+        store.settings.lock_salesperson_bookings = Boolean(b.lock_salesperson_bookings);
+      if (b.points_per_1000_inr !== undefined)
+        store.settings.points_per_1000_inr = Math.max(0, Number(b.points_per_1000_inr));
+      if (b.min_points_per_booking !== undefined)
+        store.settings.min_points_per_booking = Math.max(0, Number(b.min_points_per_booking));
+      if (b.smtp_host !== undefined) store.settings.smtp_host = String(b.smtp_host).trim();
+      if (b.smtp_port !== undefined) store.settings.smtp_port = Number(b.smtp_port || 587);
+      if (b.smtp_user !== undefined) store.settings.smtp_user = String(b.smtp_user).trim();
+      if (b.smtp_from !== undefined) store.settings.smtp_from = String(b.smtp_from).trim();
+      if (b.smtp_pass !== undefined && String(b.smtp_pass).trim() !== '') {
+        store.settings.smtp_pass = String(b.smtp_pass).trim();
+      }
+      if (b.clear_smtp_pass) {
+        store.settings.smtp_pass = '';
+      }
+    }
+
     saveStore();
-    res.json(store.settings);
+    res.json(safeSettings());
   }
 );
+
+app.post(
+  '/api/settings/test-email',
+  requireAuth,
+  requireRoles('admin', 'service_manager'),
+  async (req, res) => {
+    const store = getStore();
+    const to = String(req.body?.to_email || store.settings.service_manager_email).trim();
+    const log = await dispatchTestEmail(to);
+    res.json(log);
+  }
+);
+
+// Package Templates CRUD (Admin only)
+app.post('/api/templates', requireAuth, requireRoles('admin'), (req, res) => {
+  const store = getStore();
+  const t = req.body;
+  if (!t.name || !t.destination) {
+    return res.status(400).json({ error: 'Template name and destination are required' });
+  }
+  store.counters.template += 1;
+  const created = {
+    id: store.counters.template,
+    name: String(t.name).trim(),
+    destination: String(t.destination).trim(),
+    duration_nights: Math.max(1, Number(t.duration_nights || 2)),
+    price_per_person: Math.max(0, Number(t.price_per_person || 5555)),
+    resort_name: String(t.resort_name || '').trim(),
+    alternate_resort: String(t.alternate_resort || '').trim(),
+    meal_plan: String(t.meal_plan || 'MAP (Breakfast & Dinner)').trim(),
+    activities: String(t.activities || '').trim(),
+    sightseeing: String(t.sightseeing || '').trim(),
+    itinerary: String(t.itinerary || '').trim(),
+  };
+  store.templates.push(created);
+  saveStore();
+  res.status(201).json(created);
+});
+
+app.put('/api/templates/:id', requireAuth, requireRoles('admin'), (req, res) => {
+  const store = getStore();
+  const id = Number(req.params.id);
+  const idx = store.templates.findIndex((t) => t.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Template not found' });
+  store.templates[idx] = {
+    ...store.templates[idx],
+    ...req.body,
+    id,
+    duration_nights: Number(req.body.duration_nights ?? store.templates[idx].duration_nights),
+    price_per_person: Number(req.body.price_per_person ?? store.templates[idx].price_per_person),
+  };
+  saveStore();
+  res.json(store.templates[idx]);
+});
+
+app.delete('/api/templates/:id', requireAuth, requireRoles('admin'), (req, res) => {
+  const store = getStore();
+  const id = Number(req.params.id);
+  store.templates = store.templates.filter((t) => t.id !== id);
+  saveStore();
+  res.json({ ok: true });
+});
+
+// Admin CSV Export of All Bookings
+app.get('/api/admin/export-bookings', requireAuth, requireRoles('admin'), (_req, res) => {
+  const store = getStore();
+  const headers = [
+    'Booking ID',
+    'Status',
+    'Salesperson',
+    'Customer Name',
+    'Phone',
+    'Alternate Phone',
+    'Email',
+    'Customer Location',
+    'Destination',
+    'Travel Date',
+    'Check-in',
+    'Check-out',
+    'Pickup Location',
+    'Pickup Time',
+    'Drop Location',
+    'Drop Time',
+    'Resort Name',
+    'Alternate Resort',
+    'Meal Plan',
+    'Early Check-in Paid',
+    'Passengers',
+    'Price Per Person',
+    'Total Amount',
+    'Advance Paid',
+    'Balance Amount',
+    'Travel Charges',
+    'Per Person Travel Charges',
+    'Service Charge',
+    'Points',
+    'Internal Remarks',
+    'Created At',
+  ];
+  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = store.bookings.map((b) =>
+    [
+      b.booking_ref,
+      b.status,
+      b.salesperson_name,
+      b.customer_name,
+      b.phone,
+      b.alternate_phone,
+      b.email,
+      b.customer_location,
+      b.destination,
+      b.travel_date,
+      b.check_in,
+      b.check_out,
+      b.pickup_location,
+      b.pickup_time,
+      b.drop_location,
+      b.drop_time,
+      b.resort_name,
+      b.alternate_resort,
+      b.meal_plan,
+      b.early_checkin_paid || 'No',
+      b.passengers_count,
+      b.package_price_per_person,
+      b.total_amount,
+      b.advance_paid,
+      b.balance_amount,
+      b.travel_charges ?? 0,
+      b.per_person_travel_charges ?? 0,
+      b.service_charge ?? 0,
+      b.points ?? 0,
+      b.internal_remarks || '',
+      b.created_at,
+    ]
+      .map(esc)
+      .join(',')
+  );
+  const csv = [headers.map(esc).join(','), ...rows].join('\r\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="vistara-bookings-export.csv"');
+  res.send(csv);
+});
 
 // Audit Logs (Service Manager & Admin)
 app.get(
@@ -895,18 +1095,39 @@ app.post('/api/users', requireAuth, requireRoles('admin'), (req, res) => {
   res.status(201).json(safe);
 });
 
-app.patch('/api/users/:id', requireAuth, requireRoles('admin'), (req, res) => {
+app.patch('/api/users/:id', requireAuth, requireRoles('admin'), (req: AuthedRequest, res) => {
   const store = getStore();
-  const user = store.users.find((u) => u.id === Number(req.params.id));
+  const targetId = Number(req.params.id);
+  const user = store.users.find((u) => u.id === targetId);
   if (!user) return res.status(404).json({ error: 'User not found' });
+  if (targetId === req.user!.id && req.body.is_active === false) {
+    return res.status(400).json({ error: 'You cannot disable your own active Admin account' });
+  }
+  if (targetId === req.user!.id && req.body.role && req.body.role !== 'admin') {
+    return res.status(400).json({ error: 'You cannot demote your own Admin role' });
+  }
   if (req.body.name !== undefined) user.name = String(req.body.name).trim();
+  if (req.body.email !== undefined) user.email = String(req.body.email).trim().toLowerCase();
   if (req.body.phone !== undefined) user.phone = String(req.body.phone).trim();
   if (req.body.role !== undefined) user.role = req.body.role as UserRole;
   if (req.body.is_active !== undefined) user.is_active = Boolean(req.body.is_active);
-  if (req.body.password) user.password_hash = hashPassword(String(req.body.password));
+  if (req.body.password && String(req.body.password).trim()) {
+    user.password_hash = hashPassword(String(req.body.password).trim());
+  }
   saveStore();
   const { password_hash: _ph, ...safe } = user;
   res.json(safe);
+});
+
+app.delete('/api/users/:id', requireAuth, requireRoles('admin'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const targetId = Number(req.params.id);
+  if (targetId === req.user!.id) {
+    return res.status(400).json({ error: 'You cannot delete your own active Admin account' });
+  }
+  store.users = store.users.filter((u) => u.id !== targetId);
+  saveStore();
+  res.json({ ok: true });
 });
 
 // Explicit 404 for unknown API routes

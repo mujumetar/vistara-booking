@@ -6,6 +6,7 @@ import type {
   EmailDispatchLog,
   PackageTemplate,
   PaymentRecord,
+  SystemSettings,
   TravelReminderNotification,
   UserAccount,
 } from '../types';
@@ -100,15 +101,43 @@ export const api = {
 
   getEmails: () =>
     request<{
-      settings: { service_manager_email: string; company_name: string; support_phone: string };
+      settings: SystemSettings;
       smtp_configured: boolean;
       logs: EmailDispatchLog[];
     }>('/api/emails'),
-  updateSettings: (service_manager_email: string) =>
-    request<{ service_manager_email: string }>('/api/settings', {
+  getSettings: () => request<SystemSettings>('/api/settings'),
+  updateSettings: (data: Partial<SystemSettings> & { smtp_pass?: string; clear_smtp_pass?: boolean }) =>
+    request<SystemSettings>('/api/settings', {
       method: 'PATCH',
-      body: JSON.stringify({ service_manager_email }),
+      body: JSON.stringify(data),
     }),
+  sendTestEmail: (to_email?: string) =>
+    request<EmailDispatchLog>('/api/settings/test-email', {
+      method: 'POST',
+      body: JSON.stringify({ to_email }),
+    }),
+
+  createTemplate: (data: Partial<PackageTemplate>) =>
+    request<PackageTemplate>('/api/templates', { method: 'POST', body: JSON.stringify(data) }),
+  updateTemplate: (id: number, data: Partial<PackageTemplate>) =>
+    request<PackageTemplate>(`/api/templates/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteTemplate: (id: number) =>
+    request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+
+  downloadBookingsCsv: async () => {
+    const token = getStoredToken();
+    const res = await fetch('/api/admin/export-bookings', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error('Export failed');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vistara-bookings-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
 
   getAuditLogs: () => request<BookingAuditEntry[]>('/api/audit-logs'),
 
@@ -122,4 +151,6 @@ export const api = {
   }) => request<UserAccount>('/api/users', { method: 'POST', body: JSON.stringify(data) }),
   updateUser: (id: number, data: Record<string, unknown>) =>
     request<UserAccount>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteUser: (id: number) =>
+    request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
 };

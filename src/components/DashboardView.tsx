@@ -9,6 +9,7 @@ import {
   Plus,
   Lock,
   TrendingUp,
+  Settings,
 } from 'lucide-react';
 import type { Booking, DashboardResponse, UserAccount } from '../types';
 import { formatDate, formatINR, getStatusBadgeClass } from '../lib/format';
@@ -113,13 +114,24 @@ export function DashboardView({
               : 'Manage all bookings, internal charges, payments, modification audit logs & 1-day-before travel alerts.'}
           </p>
         </div>
-        <button
-          onClick={onNewBooking}
-          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-sm hover:bg-amber-400"
-        >
-          <Plus className="h-4 w-4" />
-          New Booking
-        </button>
+        <div className="flex flex-wrap gap-2">
+          {user.role === 'admin' && (
+            <button
+              onClick={() => onNavigate('settings')}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/25 bg-white/10 px-4 py-2.5 text-sm font-semibold text-white hover:bg-white/20"
+            >
+              <Settings className="h-4 w-4" />
+              Admin Controls
+            </button>
+          )}
+          <button
+            onClick={onNewBooking}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-sm hover:bg-amber-400"
+          >
+            <Plus className="h-4 w-4" />
+            New Booking
+          </button>
+        </div>
       </div>
 
       {/* 1-Day-Before Automatic Travel Reminders Banner (Service Manager & Admin) */}
@@ -353,10 +365,10 @@ export function DashboardView({
             </h2>
             {user.role === 'admin' && (
               <button
-                onClick={() => onNavigate('team')}
+                onClick={() => onNavigate('settings')}
                 className="text-xs font-semibold text-teal-700 hover:text-teal-900"
               >
-                Manage Accounts →
+                Manage Accounts &amp; Controls →
               </button>
             )}
           </div>

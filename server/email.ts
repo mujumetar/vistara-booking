@@ -144,29 +144,37 @@ async function deliverEmail(params: {
   booking_ref: string;
   email_type: EmailDispatchLog['email_type'];
   recipient_email: string;
+  cc_email?: string;
   recipient_role: 'customer' | 'service_manager';
   subject: string;
   html_body: string;
 }): Promise<EmailDispatchLog> {
   const store = getStore();
   let delivery_status: EmailDispatchLog['delivery_status'] = 'simulated';
-  let delivery_note = 'Logged in Email Outbox (configure SMTP_HOST, SMTP_USER, SMTP_PASS env vars for live SMTP delivery)';
+  let delivery_note =
+    'Logged in Email Outbox (configure SMTP in Admin Settings or Vercel Env Vars for live inbox delivery)';
 
-  const host = process.env.SMTP_HOST;
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
+  const host = store.settings.smtp_host || process.env.SMTP_HOST || '';
+  const port = Number(store.settings.smtp_port || process.env.SMTP_PORT || 587);
+  const user = store.settings.smtp_user || process.env.SMTP_USER || '';
+  const pass = store.settings.smtp_pass || process.env.SMTP_PASS || '';
+  const from =
+    store.settings.smtp_from ||
+    process.env.SMTP_FROM ||
+    (user ? `"${store.settings.company_name}" <${user}>` : '');
 
   if (host && user && pass && params.recipient_email) {
     try {
       const transporter = nodemailer.createTransport({
         host,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: Number(process.env.SMTP_PORT || 587) === 465,
+        port,
+        secure: port === 465,
         auth: { user, pass },
       });
       await transporter.sendMail({
-        from: process.env.SMTP_FROM || `"Vistara Holidays" <${user}>`,
+        from,
         to: params.recipient_email,
+        ...(params.cc_email ? { cc: params.cc_email } : {}),
         subject: params.subject,
         html: params.html_body,
       });
@@ -200,41 +208,71 @@ async function deliverEmail(params: {
 export async function dispatchNewBookingEmails(b: Booking): Promise<EmailDispatchLog[]> {
   const store = getStore();
   const managerEmail = store.settings.service_manager_email || 'manager@vistaraholiday.in';
+  const ccEmail = store.settings.admin_cc_email || undefined;
+  const results: EmailDispatchLog[] = [];
 
-  const customerLog = await deliverEmail({
-    booking_id: b.id,
-    booking_ref: b.booking_ref,
-    email_type: 'customer_confirmation',
-    recipient_email: b.email || 'no-email-provided@vistaraholiday.in',
-    recipient_role: 'customer',
-    subject: `Vistara Holidays Booking Confirmation — ${b.booking_ref} (${b.destination})`,
-    html_body: buildCustomerConfirmationHtml(b),
-  });
+  if (store.settings.auto_send_customer_email !== false) {
+    results.push(
+      await deliverEmail({
+        booking_id: b.id,
+        booking_ref: b.booking_ref,
+        email_type: 'customer_confirmation',
+        recipient_email: b.email || 'no-email-provided@vistaraholiday.in',
+        recipient_role: 'customer',
+        subject: `${store.settings.company_name} Booking Confirmation — ${b.booking_ref} (${b.destination})`,
+        html_body: buildCustomerConfirmationHtml(b),
+      })
+    );
+  }
 
-  const managerLog = await deliverEmail({
-    booking_id: b.id,
-    booking_ref: b.booking_ref,
-    email_type: 'service_manager_alert',
-    recipient_email: managerEmail,
-    recipient_role: 'service_manager',
-    subject: `[INTERNAL] New Booking ${b.booking_ref} — ${b.customer_name} (${b.destination}) by ${b.salesperson_name}`,
-    html_body: buildServiceManagerHtml(b),
-  });
+  if (store.settings.auto_send_manager_email !== false) {
+    results.push(
+      await deliverEmail({
+        booking_id: b.id,
+        booking_ref: b.booking_ref,
+        email_type: 'service_manager_alert',
+        recipient_email: managerEmail,
+        cc_email: ccEmail,
+        recipient_role: 'service_manager',
+        subject: `[INTERNAL] New Booking ${b.booking_ref} — ${b.customer_name} (${b.destination}) by ${b.salesperson_name}`,
+        html_body: buildServiceManagerHtml(b),
+      })
+    );
+  }
 
-  return [customerLog, managerLog];
+  return results;
 }
 
 export async function dispatchTravelReminderEmail(b: Booking): Promise<EmailDispatchLog> {
   const store = getStore();
   const managerEmail = store.settings.service_manager_email || 'manager@vistaraholiday.in';
+  const ccEmail = store.settings.admin_cc_email || undefined;
 
   return deliverEmail({
     booking_id: b.id,
     booking_ref: b.booking_ref,
     email_type: 'travel_day_reminder',
     recipient_email: managerEmail,
+    cc_email: ccEmail,
     recipient_role: 'service_manager',
     subject: `[TRAVEL TOMORROW] Reminder for ${b.booking_ref} — ${b.customer_name} (${b.destination})`,
     html_body: buildTravelReminderHtml(b),
+  });
+}
+
+export async function dispatchTestEmail(toEmail: string): Promise<EmailDispatchLog> {
+  const store = getStore();
+  return deliverEmail({
+    booking_id: 0,
+    booking_ref: 'SYSTEM-TEST',
+    email_type: 'service_manager_alert',
+    recipient_email: toEmail,
+    recipient_role: 'service_manager',
+    subject: `[TEST] ${store.settings.company_name} BMS Email Delivery Check`,
+    html_body: `<div style="font-family:Arial,sans-serif;padding:20px;border:1px solid #cbd5e1;border-radius:10px;">
+      <h2 style="margin:0 0 8px;color:#0f766e;">${escapeHtml(store.settings.company_name)} — Email Test Successful</h2>
+      <p style="font-size:14px;color:#334155;">This test verifies your BMS email configuration for booking confirmations and 1-day-before travel alerts.</p>
+      <p style="font-size:12px;color:#64748b;">Service Manager Email: ${escapeHtml(store.settings.service_manager_email)}</p>
+    </div>`,
   });
 }

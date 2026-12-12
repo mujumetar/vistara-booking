@@ -8,6 +8,7 @@ import type {
   EmailDispatchLog,
   PackageTemplate,
   PaymentRecord,
+  SystemSettings,
   TravelReminderNotification,
   UserRole,
 } from '../src/types.js';
@@ -31,11 +32,7 @@ export interface VistaraBmsStore {
   email_logs: EmailDispatchLog[];
   reminders: TravelReminderNotification[];
   templates: PackageTemplate[];
-  settings: {
-    service_manager_email: string;
-    company_name: string;
-    support_phone: string;
-  };
+  settings: SystemSettings & { smtp_pass: string };
   counters: {
     user: number;
     booking: number;
@@ -455,9 +452,22 @@ function createSeedStore(): VistaraBmsStore {
     reminders: [],
     templates,
     settings: {
-      service_manager_email: process.env.SERVICE_MANAGER_EMAIL || 'manager@vistaraholiday.in',
       company_name: 'Vistara Holidays',
+      website_url: 'https://www.vistaraholiday.in',
       support_phone: '+91 97056 76863 / +91 77290 31603',
+      service_manager_email: process.env.SERVICE_MANAGER_EMAIL || 'manager@vistaraholiday.in',
+      admin_cc_email: process.env.ADMIN_CC_EMAIL || '',
+      auto_send_customer_email: true,
+      auto_send_manager_email: true,
+      auto_travel_reminders: true,
+      lock_salesperson_bookings: true,
+      points_per_1000_inr: 2,
+      min_points_per_booking: 10,
+      smtp_host: process.env.SMTP_HOST || '',
+      smtp_port: Number(process.env.SMTP_PORT || 587),
+      smtp_user: process.env.SMTP_USER || '',
+      smtp_pass: process.env.SMTP_PASS || '',
+      smtp_from: process.env.SMTP_FROM || '',
     },
     counters: {
       user: 5,

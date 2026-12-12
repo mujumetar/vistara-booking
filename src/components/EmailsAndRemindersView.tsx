@@ -30,7 +30,7 @@ export function EmailsAndRemindersView() {
     e.preventDefault();
     setSavingEmail(true);
     try {
-      await api.updateSettings(managerEmail);
+      await api.updateSettings({ service_manager_email: managerEmail });
       await load();
     } finally {
       setSavingEmail(false);
