@@ -1,17 +1,38 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+function resolveDbPath(): string {
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return path.join(os.tmpdir(), 'vistara.db');
+  }
+  const dataDir = path.resolve(process.cwd(), 'data');
+  try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    return path.join(dataDir, 'vistara.db');
+  } catch {
+    return path.join(os.tmpdir(), 'vistara.db');
+  }
 }
 
-const DB_PATH = path.join(DATA_DIR, 'vistara.db');
-export const db = new DatabaseSync(DB_PATH);
+function createDatabase(): DatabaseSync {
+  const dbPath = resolveDbPath();
+  try {
+    const instance = new DatabaseSync(dbPath);
+    instance.exec('PRAGMA journal_mode = WAL;');
+    instance.exec('PRAGMA foreign_keys = ON;');
+    return instance;
+  } catch {
+    const fallback = new DatabaseSync(':memory:');
+    fallback.exec('PRAGMA foreign_keys = ON;');
+    return fallback;
+  }
+}
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+export const db = createDatabase();
 
 export function initSchema() {
   db.exec(`

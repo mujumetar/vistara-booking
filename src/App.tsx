@@ -11,6 +11,8 @@ import {
   Menu,
   X,
   Plus,
+  Compass,
+  ArrowLeft,
 } from 'lucide-react';
 import {
   Booking,
@@ -36,9 +38,43 @@ import { CustomerPortal } from './components/CustomerPortal';
 
 type TabKey = 'dashboard' | 'bookings' | 'leads' | 'packages' | 'operations' | 'payments';
 
+type AppRoute =
+  | { kind: 'admin'; tab: TabKey }
+  | { kind: 'customer'; mode: 'packages' | 'track' }
+  | { kind: 'not_found'; path: string };
+
+function resolveRoute(pathname: string): AppRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  switch (clean) {
+    case '/':
+    case '/dashboard':
+      return { kind: 'admin', tab: 'dashboard' };
+    case '/bookings':
+      return { kind: 'admin', tab: 'bookings' };
+    case '/leads':
+      return { kind: 'admin', tab: 'leads' };
+    case '/packages':
+      return { kind: 'admin', tab: 'packages' };
+    case '/operations':
+      return { kind: 'admin', tab: 'operations' };
+    case '/payments':
+      return { kind: 'admin', tab: 'payments' };
+    case '/book':
+    case '/portal':
+      return { kind: 'customer', mode: 'packages' };
+    case '/track':
+      return { kind: 'customer', mode: 'track' };
+    default:
+      return { kind: 'not_found', path: pathname };
+  }
+}
+
+function pathForAdminTab(tab: TabKey): string {
+  return tab === 'dashboard' ? '/' : `/${tab}`;
+}
+
 export function App() {
-  const [portalMode, setPortalMode] = useState<'admin' | 'customer'>('admin');
-  const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
+  const [route, setRoute] = useState<AppRoute>(() => resolveRoute(window.location.pathname));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
@@ -57,6 +93,19 @@ export function App() {
   const [voucherBooking, setVoucherBooking] = useState<(Booking & { payments?: Payment[] }) | null>(
     null
   );
+
+  const navigate = useCallback((path: string) => {
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setRoute(resolveRoute(path));
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setRoute(resolveRoute(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -95,16 +144,59 @@ export function App() {
     }
   }
 
-  if (portalMode === 'customer') {
+  if (route.kind === 'not_found') {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 text-center">
+        <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-8 shadow-sm space-y-4">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-500 via-teal-600 to-amber-500 text-white">
+            <Compass className="h-7 w-7" />
+          </div>
+          <div className="font-mono text-xs font-bold uppercase tracking-widest text-amber-600">
+            404 · Page Not Found
+          </div>
+          <h1 className="font-display text-2xl font-extrabold text-slate-900">
+            We couldn&apos;t find that route
+          </h1>
+          <p className="text-sm text-slate-600">
+            The path <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">{route.path}</code>{' '}
+            does not exist in Vistara Holidays BMS.
+          </p>
+          <div className="flex flex-col gap-2 pt-2 sm:flex-row">
+            <button
+              onClick={() => navigate('/')}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Staff Dashboard
+            </button>
+            <button
+              onClick={() => navigate('/book')}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Globe className="h-4 w-4" />
+              Customer Portal
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (route.kind === 'customer') {
     return (
       <CustomerPortal
+        initialMode={route.mode}
+        onModeChange={(mode) => navigate(mode === 'track' ? '/track' : '/book')}
         onSwitchToAdmin={() => {
-          setPortalMode('admin');
+          navigate('/');
           loadAll();
         }}
       />
     );
   }
+
+  const activeTab = route.tab;
+  const setActiveTab = (tab: TabKey) => navigate(pathForAdminTab(tab));
 
   const openLeadsCount = leads.filter((l) => !['Converted', 'Lost'].includes(l.stage)).length;
 
@@ -181,7 +273,7 @@ export function App() {
 
         <div className="space-y-2 border-t border-slate-800 pt-4">
           <button
-            onClick={() => setPortalMode('customer')}
+            onClick={() => navigate('/book')}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-3.5 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
           >
             <Globe className="h-4 w-4" />
@@ -219,7 +311,7 @@ export function App() {
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
-              onClick={() => setPortalMode('customer')}
+              onClick={() => navigate('/book')}
               className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 lg:hidden"
             >
               <Globe className="h-3.5 w-3.5" />
@@ -278,7 +370,7 @@ export function App() {
             <button
               onClick={() => {
                 setMobileMenuOpen(false);
-                setPortalMode('customer');
+                navigate('/book');
               }}
               className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 py-2.5 text-xs font-bold text-slate-950"
             >
@@ -288,7 +380,7 @@ export function App() {
           </div>
         )}
 
-        {/* Active View (padded at bottom on mobile for bottom nav) */}
+        {/* Active View */}
         <main className="flex-1 p-3.5 pb-24 sm:p-6 lg:pb-6">
           {activeTab === 'dashboard' && (
             <DashboardView

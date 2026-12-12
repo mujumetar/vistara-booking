@@ -24,11 +24,26 @@ import {
 import { VistaraLogo } from './VistaraLogo';
 
 interface CustomerPortalProps {
+  initialMode?: 'packages' | 'track';
+  onModeChange?: (mode: 'packages' | 'track') => void;
   onSwitchToAdmin: () => void;
 }
 
-export function CustomerPortal({ onSwitchToAdmin }: CustomerPortalProps) {
-  const [mode, setMode] = useState<'packages' | 'track'>('packages');
+export function CustomerPortal({
+  initialMode = 'packages',
+  onModeChange,
+  onSwitchToAdmin,
+}: CustomerPortalProps) {
+  const [mode, setMode] = useState<'packages' | 'track'>(initialMode);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  function switchMode(next: 'packages' | 'track') {
+    setMode(next);
+    onModeChange?.(next);
+  }
   const [packages, setPackages] = useState<TourPackage[]>([]);
   const [destFilter, setDestFilter] = useState('All');
   const [selectedPkg, setSelectedPkg] = useState<TourPackage | null>(null);
@@ -120,7 +135,7 @@ export function CustomerPortal({ onSwitchToAdmin }: CustomerPortalProps) {
           <div className="flex items-center gap-1.5 sm:gap-3">
             <button
               onClick={() => {
-                setMode('packages');
+                switchMode('packages');
                 setCreatedBooking(null);
               }}
               className={`rounded-xl px-2.5 py-2 text-xs font-semibold sm:px-3.5 sm:text-sm ${
@@ -132,7 +147,7 @@ export function CustomerPortal({ onSwitchToAdmin }: CustomerPortalProps) {
               Packages
             </button>
             <button
-              onClick={() => setMode('track')}
+              onClick={() => switchMode('track')}
               className={`rounded-xl px-2.5 py-2 text-xs font-semibold sm:px-3.5 sm:text-sm ${
                 mode === 'track'
                   ? 'bg-teal-700 text-white'

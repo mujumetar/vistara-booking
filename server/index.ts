@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, initSchema, seedIfEmpty } from './db.ts';
+import { db, initSchema, seedIfEmpty } from './db';
 
 initSchema();
 seedIfEmpty();
@@ -1021,17 +1021,26 @@ app.get('/api/public/track', (req, res) => {
   res.json({ ...formatBookingRow(row), payments });
 });
 
-// Serve production frontend if built
-const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
-  app.get('/{*splat}', (req, res, next) => {
-    if (req.path.startsWith('/api')) return next();
-    res.sendFile(path.join(distDir, 'index.html'));
+// Explicit 404 for unknown API routes
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
+// Serve production frontend locally when not running inside Vercel serverless
+if (!process.env.VERCEL) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) return next();
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT || 3001);
+  app.listen(PORT, () => {
+    console.log(`Vistara Holidays BMS API running on http://localhost:${PORT}`);
   });
 }
 
-const PORT = Number(process.env.PORT || 3001);
-app.listen(PORT, () => {
-  console.log(`Vistara Holidays BMS API running on http://localhost:${PORT}`);
-});
+export default app;
