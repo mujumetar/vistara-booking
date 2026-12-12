@@ -43,10 +43,17 @@ export function BookingsView({
 }: BookingsViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('All');
+  const [salespersonFilter, setSalespersonFilter] = useState<string>('All');
   const isPrivileged = userRole === 'admin' || userRole === 'service_manager';
+
+  const salespeopleNames = Array.from(
+    new Set(bookings.map((b) => b.salesperson_name).filter(Boolean))
+  );
 
   const filtered = bookings.filter((b) => {
     if (statusFilter !== 'All' && b.status !== statusFilter) return false;
+    if (isPrivileged && salespersonFilter !== 'All' && b.salesperson_name !== salespersonFilter)
+      return false;
     if (search.trim()) {
       const q = search.toLowerCase();
       return (
@@ -96,15 +103,31 @@ export function BookingsView({
 
       {/* Filters */}
       <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs lg:flex-row lg:items-center lg:justify-between">
-        <div className="relative flex-1 max-w-md">
-          <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-          <input
-            type="text"
-            placeholder="Search Booking ID, Customer, Phone, Resort..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-teal-600 focus:outline-none"
-          />
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-1 sm:items-center">
+          <div className="relative flex-1 max-w-md">
+            <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search Booking ID, Customer, Phone, Resort..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-teal-600 focus:outline-none"
+            />
+          </div>
+          {isPrivileged && salespeopleNames.length > 0 && (
+            <select
+              value={salespersonFilter}
+              onChange={(e) => setSalespersonFilter(e.target.value)}
+              className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 focus:border-teal-600 focus:outline-none"
+            >
+              <option value="All">All Salespeople</option>
+              {salespeopleNames.map((sp) => (
+                <option key={sp} value={sp}>
+                  {sp}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-1 lg:pb-0">
           {STATUSES.map((st) => (

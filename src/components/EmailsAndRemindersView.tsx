@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Mail, BellRing, CheckCircle2, RefreshCw, ShieldCheck, Eye } from 'lucide-react';
-import type { EmailDispatchLog, TravelReminderNotification } from '../types';
+import { Mail, BellRing, CheckCircle2, RefreshCw, ShieldCheck, Eye, History } from 'lucide-react';
+import type { BookingAuditEntry, EmailDispatchLog, TravelReminderNotification } from '../types';
 import { api } from '../lib/api';
 import { formatDate, formatINR } from '../lib/format';
 
 export function EmailsAndRemindersView() {
-  const [subTab, setSubTab] = useState<'reminders' | 'emails'>('reminders');
+  const [subTab, setSubTab] = useState<'reminders' | 'emails' | 'audit'>('reminders');
   const [reminders, setReminders] = useState<TravelReminderNotification[]>([]);
   const [emailLogs, setEmailLogs] = useState<EmailDispatchLog[]>([]);
+  const [auditLogs, setAuditLogs] = useState<BookingAuditEntry[]>([]);
   const [managerEmail, setManagerEmail] = useState('manager@vistaraholiday.in');
   const [smtpConfigured, setSmtpConfigured] = useState(false);
   const [previewEmail, setPreviewEmail] = useState<EmailDispatchLog | null>(null);
@@ -15,9 +16,14 @@ export function EmailsAndRemindersView() {
   const [sweeping, setSweeping] = useState(false);
 
   async function load() {
-    const [rem, em] = await Promise.all([api.getReminders(), api.getEmails()]);
+    const [rem, em, aud] = await Promise.all([
+      api.getReminders(),
+      api.getEmails(),
+      api.getAuditLogs(),
+    ]);
     setReminders(rem);
     setEmailLogs(em.logs);
+    setAuditLogs(aud);
     setManagerEmail(em.settings.service_manager_email);
     setSmtpConfigured(em.smtp_configured);
   }
@@ -58,10 +64,10 @@ export function EmailsAndRemindersView() {
             Inspect separated Customer vs Service Manager emails and tomorrow&apos;s travel notifications
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1 sm:pb-0">
           <button
             onClick={() => setSubTab('reminders')}
-            className={`rounded-xl px-3.5 py-2 text-xs font-semibold ${
+            className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold ${
               subTab === 'reminders' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-200 text-slate-700'
             }`}
           >
@@ -69,11 +75,19 @@ export function EmailsAndRemindersView() {
           </button>
           <button
             onClick={() => setSubTab('emails')}
-            className={`rounded-xl px-3.5 py-2 text-xs font-semibold ${
+            className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold ${
               subTab === 'emails' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-200 text-slate-700'
             }`}
           >
             Email Dispatch Log ({emailLogs.length})
+          </button>
+          <button
+            onClick={() => setSubTab('audit')}
+            className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold ${
+              subTab === 'audit' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-200 text-slate-700'
+            }`}
+          >
+            Activity Audit Log ({auditLogs.length})
           </button>
         </div>
       </div>
@@ -170,11 +184,14 @@ export function EmailsAndRemindersView() {
                     <div>Pickup: {rem.pickup_location} ({rem.pickup_time})</div>
                     <div>Drop: {rem.drop_location} ({rem.drop_time})</div>
                   </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">
+                  <div className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700 space-y-1">
                     <div><strong>Activities:</strong> {rem.activities || '—'}</div>
-                    <div className="mt-1"><strong>Sightseeing:</strong> {rem.sightseeing || '—'}</div>
+                    <div><strong>Sightseeing:</strong> {rem.sightseeing || '—'}</div>
+                    {rem.itinerary && (
+                      <div className="whitespace-pre-line"><strong>Itinerary:</strong> {rem.itinerary}</div>
+                    )}
                     {rem.internal_remarks && (
-                      <div className="mt-1 text-amber-900">
+                      <div className="text-amber-900">
                         <strong>Internal Remarks:</strong> {rem.internal_remarks}
                       </div>
                     )}
@@ -232,6 +249,36 @@ export function EmailsAndRemindersView() {
                       <Eye className="h-3.5 w-3.5" />
                       Preview HTML
                     </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'audit' && (
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
+          <div className="border-b border-slate-200 bg-slate-50 px-5 py-3.5 flex items-center gap-2">
+            <History className="h-4 w-4 text-amber-600" />
+            <h2 className="font-display text-sm font-bold text-slate-900">
+              Complete Modification Activity Log (All Bookings)
+            </h2>
+          </div>
+          {auditLogs.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500">No modifications recorded yet.</div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {auditLogs.map((log) => (
+                <div key={log.id} className="flex flex-col justify-between gap-1 px-5 py-3 text-xs sm:flex-row sm:items-center">
+                  <div>
+                    <span className="font-mono font-bold text-teal-800">{log.booking_ref}</span> ·{' '}
+                    <strong className="text-slate-900">{log.field_label}</strong>:{' '}
+                    <span className="text-rose-600 line-through">{log.previous_value}</span> →{' '}
+                    <span className="font-semibold text-emerald-700">{log.new_value}</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    {log.changed_by} ({log.changed_by_role}) · {log.changed_at}
                   </div>
                 </div>
               ))}

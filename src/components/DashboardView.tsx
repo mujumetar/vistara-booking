@@ -187,7 +187,20 @@ export function DashboardView({
                   Resort: <strong>{rem.resort_name}</strong> · Travel: {formatDate(rem.travel_date)}
                 </div>
                 <div className="text-slate-600">
+                  Check-in / Check-out: {formatDate(rem.check_in)} → {formatDate(rem.check_out)}
+                </div>
+                <div className="text-slate-600">
                   Pickup: {rem.pickup_location} ({rem.pickup_time}) · Drop: {rem.drop_location} ({rem.drop_time})
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2 text-[11px] text-slate-700 space-y-0.5">
+                  <div><strong>Activities:</strong> {rem.activities || '—'}</div>
+                  <div><strong>Sightseeing:</strong> {rem.sightseeing || '—'}</div>
+                  {rem.itinerary && (
+                    <div className="line-clamp-2"><strong>Itinerary:</strong> {rem.itinerary}</div>
+                  )}
+                  {rem.internal_remarks && (
+                    <div className="text-amber-900"><strong>Internal Remarks:</strong> {rem.internal_remarks}</div>
+                  )}
                 </div>
                 <div className="flex flex-wrap justify-between gap-2 border-t border-slate-100 pt-1.5">
                   <span>
@@ -390,6 +403,18 @@ export function DashboardView({
                     <td className="px-4 py-3">
                       <div className="font-semibold text-slate-900">{sp.name}</div>
                       <div className="text-[11px] text-slate-500">{sp.email}</div>
+                      {sp.monthly?.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {sp.monthly.map((m) => (
+                            <span
+                              key={m.month}
+                              className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+                            >
+                              {m.month}: {m.count} · {formatINR(m.revenue)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-center font-bold">{sp.total_bookings}</td>
                     <td className="px-4 py-3 text-center font-semibold text-emerald-700">
